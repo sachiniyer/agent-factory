@@ -26,7 +26,6 @@ func retryTestListeners(t *testing.T, failures int32) (*Manager, *webListeners, 
 
 	cfg := config.DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
 	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))

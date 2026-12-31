@@ -1,16 +1,15 @@
-// Pins the reachability-cache contract of `previewOriginReachable` (#1856 step 3b):
-// the browser-side probe that decides whether a web tab may move from the
-// same-origin daemon mirror onto its own per-tab preview origin. The answer is
-// memoized in the module-scope `previewReachable` map keyed by preview PORT.
+// Pins the reachability-cache contract of the framed probe behind
+// `editorOriginReachable` (#6002): the browser-side check that decides whether a
+// tab may move from the same-origin daemon mirror onto its own pool port. The
+// answer is memoized in the module-scope `previewReachable` map.
 //
-// The bug these guard against: a SUCCESSFUL probe was cached for the whole SPA
-// lifetime (only a FAILURE evicted), so a per-tab origin that became
-// browser-unreachable LATER (same port, daemon's bind still up, but the
-// browser-to-port network path broken — e.g. the preview-port ssh forward
-// dropped while the main forward stayed up) kept returning the stale `true`,
-// navigating the frame to a dead origin with no fallback. The fix threads the
-// user-initiated ↻ / Retry `fresh` flag into `previewOriginReachable` so an
-// explicit re-probe bypasses the cache the same way it bypasses `previewSrcOnce`.
+// The bug these guard against (#1856 step 3b, first found on the retired preview
+// listener): a SUCCESSFUL probe was cached for the whole SPA lifetime (only a
+// FAILURE evicted), so an origin that became browser-unreachable LATER (the port
+// forward dropped while the main forward stayed up) kept returning the stale
+// `true`, navigating the frame to a dead origin with no fallback. The user-initiated
+// ↻ / Retry `fresh` flag bypasses the cache the same way it bypasses
+// `previewSrcOnce`.
 //
 // split.ts → terminal.ts → xterm's stylesheet + UMD bundle, neither of which
 // plain node can load (esbuild resolves them at bundle time). Stub them out
@@ -23,15 +22,13 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 
 register("./browser_stub_loader.mjs", import.meta.url);
-const { previewOriginReachable, editorOriginReachable, PREVIEW_PROBE_MESSAGE, EDITOR_PROBE_MESSAGE } =
+const { editorOriginReachable, EDITOR_PROBE_MESSAGE } =
   (await import("./tab_origin.js")) as {
-    previewOriginReachable: (origin: string, fresh?: boolean) => Promise<boolean>;
     editorOriginReachable: (origin: string, fresh?: boolean) => Promise<boolean>;
-    PREVIEW_PROBE_MESSAGE: string;
     EDITOR_PROBE_MESSAGE: string;
   };
 
-/** A fake iframe the probe creates. Only the surface `previewOriginReachable`
+/** A fake iframe the probe creates. Only the surface the probe
  *  touches is implemented; `contentWindow` is a unique object so the message
  *  handler's `e.source === frame.contentWindow` identity check works. */
 interface FakeFrame {
@@ -141,7 +138,7 @@ function stubDom(t: import("node:test").TestContext): ProbeControls {
       }
       return f;
     },
-    deliverSuccess: (frame: FakeFrame, data: string = PREVIEW_PROBE_MESSAGE) => {
+    deliverSuccess: (frame: FakeFrame, data: string = EDITOR_PROBE_MESSAGE) => {
       for (const fn of [...listeners]) {
         fn({ source: frame.contentWindow, data });
       }
@@ -157,13 +154,13 @@ function stubDom(t: import("node:test").TestContext): ProbeControls {
   };
 }
 
-/** Unique preview ports per test so the module-scope `previewReachable` map
+/** Unique ports per test so the module-scope `previewReachable` map
  *  (which persists across tests within this file's process) cannot let one
  *  test's cached answer leak into another. */
 let portSeq = 9000;
 function freshOrigin(): string {
   portSeq += 1;
-  return `http://afprobe.localhost:${portSeq}/`;
+  return `http://127.0.0.1:${portSeq}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -174,13 +171,13 @@ test("a successful probe is cached: a second non-fresh call reuses it without re
   const dom = stubDom(t);
   const origin = freshOrigin();
 
-  const first = previewOriginReachable(origin, false);
+  const first = editorOriginReachable(origin, false);
   assert.equal(dom.iframeCount(), 1, "the first probe creates a hidden frame");
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await first, true);
 
   // A cache hit must NOT create a second iframe — one probe answers the page.
-  const cached = previewOriginReachable(origin, false);
+  const cached = editorOriginReachable(origin, false);
   assert.equal(dom.iframeCount(), 1, "a cached success is reused, never re-probed");
   assert.equal(await cached, true);
 });
@@ -189,14 +186,14 @@ test("a failed probe is evicted: the next call re-probes rather than pinning a s
   const dom = stubDom(t);
   const origin = freshOrigin();
 
-  const first = previewOriginReachable(origin, false);
+  const first = editorOriginReachable(origin, false);
   assert.equal(dom.iframeCount(), 1);
   dom.fireTimeout();
   assert.equal(await first, false);
   assert.equal(dom.listenerCount(), 0, "the failed probe tears its listener down");
 
   // The failure must have evicted itself so ↻ (and an ordinary reload) re-probes.
-  const second = previewOriginReachable(origin, false);
+  const second = editorOriginReachable(origin, false);
   assert.equal(dom.iframeCount(), 2, "an evicted failure re-probes on the next call");
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await second, true);
@@ -211,17 +208,17 @@ test("THE FIX: fresh bypasses a cached success and re-probes the port", async (t
   const origin = freshOrigin();
 
   // Prime the cache with a successful probe.
-  const first = previewOriginReachable(origin, false);
+  const first = editorOriginReachable(origin, false);
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await first, true);
   assert.equal(dom.iframeCount(), 1);
 
   // A non-fresh call hits the cache (no new frame) — the prior behavior.
-  void previewOriginReachable(origin, false);
+  void editorOriginReachable(origin, false);
   assert.equal(dom.iframeCount(), 1, "non-fresh still reuses the cached success");
 
   // The user clicks ↻: `fresh` must bypass the cache and re-probe.
-  const retry = previewOriginReachable(origin, true);
+  const retry = editorOriginReachable(origin, true);
   assert.equal(dom.iframeCount(), 2, "fresh re-probes instead of returning the stale true");
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await retry, true);
@@ -231,9 +228,9 @@ test("THE FIX (bug scenario): after a cached success, a fresh re-probe that now 
   const dom = stubDom(t);
   const origin = freshOrigin();
 
-  // Step 1: the preview port was reachable, the per-tab probe succeeded, and the
-  // success was cached for the SPA's lifetime.
-  const first = previewOriginReachable(origin, false);
+  // Step 1: the port was reachable, the probe succeeded, and the success was
+  // cached for the SPA's lifetime.
+  const first = editorOriginReachable(origin, false);
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await first, true);
 
@@ -241,7 +238,7 @@ test("THE FIX (bug scenario): after a cached success, a fresh re-probe that now 
   // daemon stays bound and keeps vending the same origin. The user clicks ↻.
   // BEFORE the fix this returned the stale cached `true` and pointed the frame at
   // the dead origin; AFTER it re-probes, finds the port unreachable, and falls back.
-  const retry = previewOriginReachable(origin, true);
+  const retry = editorOriginReachable(origin, true);
   assert.equal(dom.iframeCount(), 2, "fresh re-probes the now-dead port");
   dom.fireTimeout();
   assert.equal(await retry, false, "fresh re-probe returns false → pane stays on the mirror");
@@ -252,17 +249,17 @@ test("after a fresh re-probe fails, a subsequent non-fresh call re-probes (the f
   const dom = stubDom(t);
   const origin = freshOrigin();
 
-  const first = previewOriginReachable(origin, false);
+  const first = editorOriginReachable(origin, false);
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await first, true);
 
-  const retry = previewOriginReachable(origin, true);
+  const retry = editorOriginReachable(origin, true);
   dom.fireTimeout();
   assert.equal(await retry, false);
 
   // The fresh failure evicted the entry, so the cache is empty: the next ordinary
   // load re-probes rather than inheriting either the old true or the new false.
-  const again = previewOriginReachable(origin, false);
+  const again = editorOriginReachable(origin, false);
   assert.equal(dom.iframeCount(), 3, "an evicted failure is re-probed on the next call");
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await again, true);
@@ -272,7 +269,7 @@ test("fresh on a never-cached port just probes (deleting a missing key is a no-o
   const dom = stubDom(t);
   const origin = freshOrigin();
 
-  const retry = previewOriginReachable(origin, true);
+  const retry = editorOriginReachable(origin, true);
   assert.equal(dom.iframeCount(), 1, "fresh on a cold cache probes exactly once");
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await retry, true);
@@ -282,19 +279,19 @@ test("a successful fresh re-probe re-caches, so a later non-fresh call still hit
   const dom = stubDom(t);
   const origin = freshOrigin();
 
-  const first = previewOriginReachable(origin, false);
+  const first = editorOriginReachable(origin, false);
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await first, true);
   assert.equal(dom.iframeCount(), 1);
 
-  const retry = previewOriginReachable(origin, true);
+  const retry = editorOriginReachable(origin, true);
   dom.deliverSuccess(dom.lastFrame());
   assert.equal(await retry, true);
   assert.equal(dom.iframeCount(), 2);
 
   // The fresh success re-cached, so the cache is NOT permanently broken by a
   // `fresh` bypass: a later ordinary load still reuses the fresh answer.
-  void previewOriginReachable(origin, false);
+  void editorOriginReachable(origin, false);
   assert.equal(dom.iframeCount(), 2, "the fresh success is re-cached for later reuse");
 });
 
@@ -304,18 +301,18 @@ test("fresh drops ONLY the named port: a cached answer for another port survives
   const b = freshOrigin();
 
   // Cache a success on port A.
-  const pa = previewOriginReachable(a, false);
+  const pa = editorOriginReachable(a, false);
   dom.deliverSuccess(dom.lastFrame());
   await pa;
 
   // A fresh re-probe for a DIFFERENT port B must not evict A's cached answer.
-  const pb = previewOriginReachable(b, true);
+  const pb = editorOriginReachable(b, true);
   assert.equal(dom.iframeCount(), 2, "fresh probes port B");
   dom.deliverSuccess(dom.lastFrame());
   await pb;
 
   // A's cache entry is still live: a non-fresh call on A does NOT re-probe.
-  void previewOriginReachable(a, false);
+  void editorOriginReachable(a, false);
   assert.equal(dom.iframeCount(), 2, "port A's cached success survived the fresh call on B");
 });
 
@@ -328,8 +325,8 @@ test("editor origin: the probe frames the editor listener's probe page and accep
   const dom = stubDom(t);
   const p = editorOriginReachable("https://box.tailnet.ts.net:9301", true);
   assert.equal(dom.lastFrame().src, "https://box.tailnet.ts.net:9301/_af/editor-probe");
-  // The preview listener's message must not prove the EDITOR port is reachable.
-  dom.deliverSuccess(dom.lastFrame(), PREVIEW_PROBE_MESSAGE);
+  // Any other message must not prove the editor port is reachable.
+  dom.deliverSuccess(dom.lastFrame(), "af-preview-origin-ok");
   dom.deliverSuccess(dom.lastFrame(), EDITOR_PROBE_MESSAGE);
   assert.equal(await p, true);
 });
@@ -354,15 +351,11 @@ test("editor origin: a malformed origin is unreachable without probing", async (
 
 // #8819 review: a pool port's probe page round-trips a cookie before it reports,
 // so its frame needs a real origin (it is the daemon's page, on an origin of its
-// own); the preview listener's *.localhost probe keeps its opaque frame.
-test("probe sandboxes: a pool port's probe frame may keep its origin; the preview probe's may not", async (t) => {
+// own).
+test("probe sandbox: a pool port's probe frame may keep its origin", async (t) => {
   const dom = stubDom(t);
   const editor = editorOriginReachable("https://box.tailnet.ts.net:9304", true);
   assert.equal(dom.lastFrame().attrs.sandbox, "allow-scripts allow-same-origin");
   dom.deliverSuccess(dom.lastFrame(), EDITOR_PROBE_MESSAGE);
   assert.equal(await editor, true);
-  const preview = previewOriginReachable("http://af123.localhost:8444", true);
-  assert.equal(dom.lastFrame().attrs.sandbox, "allow-scripts");
-  dom.deliverSuccess(dom.lastFrame(), PREVIEW_PROBE_MESSAGE);
-  assert.equal(await preview, true);
 });

@@ -79,7 +79,7 @@ const stubDaemonListenerAddr = "10.0.0.7:9443"
 // so it canonicalizes first, as the daemon does.
 func (d *stubDaemon) listenerAddrFor(key string) string {
 	switch config.CanonicalConfigKey(key) {
-	case "network.listen_addr", "network.preview_listen_addr":
+	case "network.listen_addr":
 		return stubDaemonListenerAddr
 	default:
 		return ""

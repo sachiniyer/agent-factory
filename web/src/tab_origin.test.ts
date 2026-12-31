@@ -28,7 +28,7 @@ test("the blocked hint names the cause and the commands for this machine", () =>
   const off = blockedNotice("");
   assert.equal(off.kind, "blocked");
   assert.match(off.text, /no origin of its own/);
-  assert.match(off.text, /preview_listen_addr no longer serves web tabs/, "#8960: a viewer who relied on it is told why");
+  assert.doesNotMatch(off.text, /preview_listen_addr/, "#8972: the retired key is not named");
   assert.equal(off.commands[0], "af config set network.tab_origin_ports 9100-9119");
   assert.match(off.commands[1], /tailscale serve/);
   const set = blockedNotice("9300-9301");
@@ -133,24 +133,21 @@ test("an explicit pool's unreachable port is asked again on the next load", asyn
   assert.notEqual(r.src, "");
 });
 
-test("#8944: a same-machine editor with no preview origin asks for a pool port", async (t) => {
+test("#8972: an editor asks only for its pool port, never a preview origin", async (t) => {
   const urls: string[] = [];
   const g = globalThis as { fetch: unknown };
   const prev = g.fetch;
   g.fetch = async (url: string): Promise<Response> => {
     urls.push(url);
-    const body = url.startsWith("/v1/preview-auth")
-      ? { data: null, error: { message: "off" } }
-      : { data: { origin: "http://127.0.0.1:20100", bootstrap_url: "http://127.0.0.1:20100/_af/editor-bootstrap?t=x" }, error: null };
-    return { ok: !url.startsWith("/v1/preview-auth"), status: 200, json: async () => body } as unknown as Response;
+    const body = { data: { origin: "http://127.0.0.1:20100", bootstrap_url: "http://127.0.0.1:20100/_af/editor-bootstrap?t=x" }, error: null };
+    return { ok: true, status: 200, json: async () => body } as unknown as Response;
   };
   t.after(() => {
     g.fetch = prev;
   });
   const { reachable: _r, ...rest } = opts({ isEditor: true });
   void _r;
-  // The probe needs a DOM; the editor's own port is only asked for here, which is
-  // the change (#8944): before, a same-machine editor never asked.
+  // The probe needs a DOM.
   installFakeDom();
   const w = globalThis as { window?: unknown };
   const prevWindow = w.window;
@@ -160,12 +157,12 @@ test("#8944: a same-machine editor with no preview origin asks for a pool port",
   t.after(() => {
     w.window = prevWindow;
   });
-  void ownOrigin({ ...rest, sameMachine: true });
+  void ownOrigin(rest);
   await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.deepEqual(urls, ["/v1/preview-auth?session=s%201&tab=t1", "/v1/editor-origin?session=s%201"]);
+  assert.deepEqual(urls, ["/v1/editor-origin?session=s%201"]);
 });
 
-test("#8960: a same-machine web tab never asks for a preview origin, only its pool port", async (t) => {
+test("#8960: a web tab asks only for its pool port", async (t) => {
   const urls: string[] = [];
   const g = globalThis as { fetch: unknown };
   const prev = g.fetch;
@@ -178,7 +175,7 @@ test("#8960: a same-machine web tab never asks for a preview origin, only its po
   });
   const { reachable: _r, ...rest } = opts();
   void _r;
-  assert.deepEqual(await ownOrigin({ ...rest, sameMachine: true }), { src: "", open: "", notice: null, bootstrap: false });
+  assert.deepEqual(await ownOrigin(rest), { src: "", open: "", notice: null, bootstrap: false });
   assert.deepEqual(urls, ["/v1/tab-origin?session=s%201&tab=t1"]);
 });
 

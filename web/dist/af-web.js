@@ -15588,12 +15588,6 @@ function paneAddressUsesOrdinal(webTarget, realId) {
   }
   return realId === "";
 }
-function canUsePreviewOrigin(loc) {
-  if (loc.protocol !== "http:") {
-    return false;
-  }
-  return isLoopbackHost(loc.hostname);
-}
 function webSandbox(isVSCode, onPreviewOrigin) {
   const base = "allow-scripts allow-forms allow-popups allow-modals";
   if (isVSCode) {
@@ -16786,7 +16780,6 @@ var SplitView = class {
         previewSrcOnce = mayUsePreviewOrigin && !this.archived ? loadTabOrigin().then(async (m) => {
           const r = await m.ownOrigin({
             isEditor: isVSCode,
-            sameMachine: canUsePreviewOrigin(window.location),
             sessionId,
             tabId: realId,
             target,

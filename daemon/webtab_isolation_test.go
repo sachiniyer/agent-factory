@@ -503,8 +503,8 @@ func TestWorkspaceIsolation_EditorWebSocketOnlyFromItsOwnOrigin(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 }
 
-// Rule 4 holds on an editor's OWN origin too (the preview listener's editor origin
-// and the editor-origin ports reach the same core with previewOrigin set): there it
+// Rule 4 holds on an editor's OWN origin too (an editor-origin port reaches the
+// same core with previewOrigin set): there it
 // protects the editor from a page on any other origin, the browser's other tabs
 // included.
 func TestWorkspaceIsolation_EditorWebSocketRuleOnItsOwnOrigin(t *testing.T) {

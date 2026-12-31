@@ -74,7 +74,6 @@ import { icon } from "./icon.js";
 // target to classify). Calling it directly here would re-fork the question.
 import {
   cacheBustedWebSrc,
-  canUsePreviewOrigin,
   iframeIdentity,
   iframeIsProxied,
   iframeRoute,
@@ -1863,47 +1862,39 @@ export class SplitView {
     // Item A routes it to the persistent fallback instead of the frame.
     const external = !proxied;
 
-    // The tab's OWN preview origin (#1856 step 3b), resolved lazily and at most once
-    // per mount: "" means there is none and the mirror src stands. Memoized on the
-    // PROMISE, not the value, so a Retry racing the first load cannot issue a second
-    // /v1/preview-auth round trip or pick a different answer than the frame already
-    // navigated to.
-    //
-    // It is asked for only when this page could actually reach one. A remote viewer
-    // (the SPA served from anything but a loopback address) would resolve an
-    // af….localhost name to its OWN machine, so it keeps the same-origin sandboxed
-    // mirror — unchanged from every release before this one, and the only thing that
-    // works through a single forwarded port.
+    // The tab's OWN origin (a pool port), resolved lazily and at most once per mount:
+    // "" means there is none and the mirror src stands. Memoized on the PROMISE, not
+    // the value, so a Retry racing the first load cannot issue a second round trip
+    // or pick a different answer than the frame already navigated to.
     let previewSrcOnce: Promise<string> | null = null;
     // The editor-port origin (W5.2) answers with a SINGLE-USE bootstrap URL, so it is
     // re-asked on every load. openTo is what "Open" should hand the user instead of
-    // openHref, if anything: an editor's plain port origin, or a *.localhost preview.
+    // openHref, if anything: an editor's plain port origin.
     let portBootstrap = false;
     let openTo = "";
     const resolvePreviewSrc = (fresh: boolean): Promise<string> => {
       if (fresh || portBootstrap) {
         // A user-initiated ↻ / Retry re-asks. An editor-port bootstrap URL is
-        // single-use (W5.2), so it is never replayed: every load asks again. `preview_listen_addr` applies LIVE
-        // (#2480), so between two loads of the SAME pane the listener may have moved
-        // port or been turned off — and a cached answer would keep pointing the frame
-        // at a dead port instead of falling back to the mirror or picking up the new
-        // one. Re-asking is what ↻ already means for the liveness probe and the cache
-        // buster; the origin is the third thing "give me the current page" covers.
+        // single-use (W5.2), so it is never replayed: every load asks again. The pool
+        // applies LIVE (#8816), so between two loads of the SAME pane it may have
+        // changed — and a cached answer would keep pointing the frame at a dead port
+        // instead of falling back to the mirror or picking up the new one. Re-asking
+        // is what ↻ already means for the liveness probe and the cache buster; the
+        // origin is the third thing "give me the current page" covers.
         previewSrcOnce = null;
         portBootstrap = false;
         openTo = "";
       }
       if (previewSrcOnce === null) {
-        // Which origin of its own this tab gets, if any (tab_origin.ts ownOrigin): for
-        // an editor, the preview listener's *.localhost one for a same-machine viewer;
-        // else, and always for a web tab (#8960), a port of network.tab_origin_ports
-        // (#8816; W5.2 for an editor). Resolved in the lazy
+        // Which origin of its own this tab gets, if any (tab_origin.ts ownOrigin): a
+        // port of network.tab_origin_ports (#8816; W5.2 for an editor, and every
+        // viewer since #8972). Resolved in the lazy
         // chunk, and every failure, a chunk that will not load included, keeps the
         // mirror: this path only ever improves on it.
         previewSrcOnce = mayUsePreviewOrigin && !this.archived
           ? loadTabOrigin().then(async (m) => {
             const r = await m.ownOrigin({
-              isEditor: isVSCode, sameMachine: canUsePreviewOrigin(window.location),
+              isEditor: isVSCode,
               sessionId, tabId: realId, target, token: this.token ?? "", fresh,
             });
             if (!disposed) m.showNotice(notice, r.notice, realId);

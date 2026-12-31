@@ -80,7 +80,7 @@ export function isLoopbackWebUrl(raw: string): boolean {
 }
 
 /** Compatibility predicate for old daemon records and the browser's own host. */
-function isLoopbackHost(raw: string): boolean {
+export function isLoopbackHost(raw: string): boolean {
   const host = raw.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (host === "localhost" || host.endsWith(".localhost")) return true;
   if (host.includes(":")) {
@@ -285,44 +285,6 @@ export function paneAddressUsesOrdinal(webTarget: string | null, realId: string)
     return false; // proxied → id-keyed (#1810); external → the target URL itself
   }
   return realId === ""; // a legacy terminal streams by ?tab=<ordinal>
-}
-
-/** Whether a per-tab preview origin is even worth ASKING about from this page
- *  (#1856 step 3b) — a cheap precondition, never the whole answer.
- *
- *  A per-tab origin is an `http://af….localhost:<port>` name, and *.localhost is
- *  resolved by the BROWSER to its own loopback (RFC 6761) — never by DNS, never to
- *  the daemon's machine. Two things follow, and only the first is decidable here:
- *
- *  - an `https://` page cannot frame a plain-`http://` origin at all (mixed
- *    content), and a page served from a non-loopback host is definitively remote;
- *  - but a loopback `location` does NOT prove the daemon is local. Under
- *    `ssh -L 8443:127.0.0.1:8443 remote` the browser URL is `http://localhost:8443`
- *    while the daemon — and its preview port — are on the far end, and that port is
- *    usually not forwarded. Switching a frame there on the strength of this check
- *    alone would abandon a WORKING tunnelled mirror for an address that resolves to
- *    the viewer's own machine.
- *
- *  So this gates the round trip, and `previewOriginReachable` (tab_origin.ts) decides:
- *  it asks the browser to actually load something from the preview port. That also
- *  answers the browser-support question — Safari does not resolve *.localhost — with
- *  no user-agent sniffing.
- *
- *  Mirrors isLoopbackWebUrl's host rules on the PAGE's own address rather than a
- *  target's. */
-export function canUsePreviewOrigin(loc: { protocol: string; hostname: string }): boolean {
-  if (loc.protocol !== "http:") {
-    return false; // an https:// page cannot frame a plain-http per-tab origin
-  }
-  return isLoopbackHost(loc.hostname);
-}
-
-/** The iframe src for a VS Code tab on its OWN preview origin (#2743): the bare
- *  origin root, which the editor owns. `origin` is what GET /v1/preview-auth vended,
- *  `http://af<label>.localhost:<port>`; its label is the credential, so nothing is
- *  appended to authenticate. */
-export function previewOriginSrc(origin: string): string {
-  return `${origin.replace(/\/$/, "")}/`;
 }
 
 /** The `sandbox` attribute an iframe pane must carry, given WHAT it frames.

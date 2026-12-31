@@ -444,7 +444,6 @@ func TestTabOpen_TheGuardLetsThroughOnlyAPageLoadOfTheRoute(t *testing.T) {
 		"an escaped spelling":   req(http.MethodGet, "/v1/tab%2Dopen"+q, pageLoadFrom("cross-site")),
 		"the pane's mint":       req(http.MethodGet, "/v1/tab-origin"+q, pageLoadFrom("cross-site")),
 		"another route":         req(http.MethodGet, "/v1/health", pageLoadFrom("cross-site")),
-		"the mirror's sibling":  req(http.MethodGet, "/v1/preview-auth"+q, pageLoadFrom("same-site")),
 	} {
 		d := crossSiteRefusal(r, nil, nil, true)
 		if assert.NotNil(t, d, name) {

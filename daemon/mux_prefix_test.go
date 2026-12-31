@@ -26,7 +26,7 @@ import (
 // HTTPRoutes(), so the internal routes were covered by nothing.
 //
 // It does NOT cover the hand-registered routes (the WS stream/events routes, the
-// config-assistant trio, preview-auth, the webtab proxy). Four attempts to cover
+// config-assistant trio, the webtab proxy). Four attempts to cover
 // them are worth recording, because the lesson generalizes past this file:
 //
 //   - A source scan for `mux.HandleFunc` missed a receiver named anything else,

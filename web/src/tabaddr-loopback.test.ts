@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isLoopbackWebUrl, iframeIsProxied, iframeRoute, blockedWebTargetMessage, canUsePreviewOrigin } from "./tabaddr.js";
+import { isLoopbackWebUrl, iframeIsProxied, iframeRoute, blockedWebTargetMessage, isLoopbackHost } from "./tabaddr.js";
 import { TabKind } from "./types.js";
 
 test("web mirror agrees with Go on *.localhost", () => {
@@ -27,11 +27,11 @@ for (const { host, proxied, direct_unsafe } of vectors) {
     let browserLoopback = false;
     try {
       const url = new URL(`http://${host}/`);
-      browserLoopback = canUsePreviewOrigin(url);
+      browserLoopback = isLoopbackHost(url.hostname);
     } catch { /* malformed numeric hosts cannot resolve to browser loopback */ }
     assert.equal(!proxied && browserLoopback, direct_unsafe);
     if (direct_unsafe) assert.equal(iframeRoute({ kind: TabKind.Web, target: `http://${host}/` }), "blocked");
-    assert.equal(canUsePreviewOrigin({ protocol: "http:", hostname: host }), proxied);
+    assert.equal(isLoopbackHost(host), proxied);
   });
 }
 test("daemon projection overrides the compatibility predicate in both directions", () => {

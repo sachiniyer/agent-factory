@@ -11330,8 +11330,8 @@ test("vscode tab (#2743): one session's editor state is readable in another's on
   // to generate history with. What is under test is the PARTITION, not VS Code.
   const afBin = process.env.AF_BIN;
   const mockRepo = process.env.AF_MOCK_REPO;
-  const previewPort = process.env.AF_WEB_PREVIEW_PORT;
-  test.skip(!afBin || !mockRepo || !previewPort, "set only by web-selftest-entry.sh");
+  const editorPool = process.env.AF_EDITOR_POOL_PORTS;
+  test.skip(!afBin || !mockRepo || !editorPool, "set only by web-selftest-entry.sh");
   const { execFileSync } = await import("node:child_process");
   const af = (...args: string[]): void => {
     execFileSync(afBin as string, ["--repo", mockRepo as string, ...args], { stdio: "pipe" });
@@ -11347,8 +11347,8 @@ test("vscode tab (#2743): one session's editor state is readable in another's on
   // these contain none), so the rail's hasText lookups cannot cross-match.
   const SA = "probe-2743-alpha";
   const SB = "probe-2743-beta";
-  const setPreview = (value: string): void => {
-    execFileSync(afBin as string, ["config", "set", "preview_listen_addr", value], { stdio: "pipe" });
+  const setPool = (value: string): void => {
+    execFileSync(afBin as string, ["config", "set", "network.tab_origin_ports", value], { stdio: "pipe" });
   };
 
   const PROBE_KEY = "af-2743-probe";
@@ -11402,32 +11402,31 @@ test("vscode tab (#2743): one session's editor state is readable in another's on
     await expect(row(page, SA)).toHaveCount(1, { timeout: 30_000 });
     await expect(row(page, SB)).toHaveCount(1, { timeout: 30_000 });
 
-    // ---- 1. THE LEAK, on today's shared origin (preview_listen_addr unset) --------
+    // ---- 1. THE LEAK, on the shared origin (the pool off, as the harness starts) ----
     const a0 = await openEditor(SA);
-    expect(a0.frameUrl, "with no preview listener the editor is on the SPA's own origin").toMatch(
+    expect(a0.frameUrl, "with no pool the editor is on the SPA's own origin").toMatch(
       /^\/v1\/webtab\//,
     );
     await inEditor(a0.origin, ([k, v]) => window.localStorage.setItem(k, v));
 
     const b0 = await openEditor(SB);
-    expect(b0.origin, "both editors share the SPA origin today — that IS the bug").toBe(a0.origin);
+    expect(b0.origin, "both editors share the SPA origin — that IS the bug").toBe(a0.origin);
     const leaked = await inEditor(b0.origin, ([k]) => window.localStorage.getItem(k));
     expect(
       leaked,
       "session B's editor reads session A's state on the shared origin — the #2743 leak, reproduced",
     ).toBe(PROBE_VALUE);
 
-    // ---- 2. THE FIX: a per-session origin ----------------------------------------
-    setPreview(`127.0.0.1:${previewPort}`);
+    // ---- 2. THE FIX: a per-session origin, one pool port each (#8972) --------------
+    setPool(editorPool as string);
     await page.reload();
 
     const a1 = await openEditor(SA);
     const b1 = await openEditor(SB);
-    const originRe = new RegExp(`^http://af[a-z2-7]{32}\\.localhost:${previewPort}$`);
-    expect(a1.origin, "session A's editor moves to its own origin").toMatch(originRe);
-    expect(b1.origin, "session B's editor moves to its own origin").toMatch(originRe);
+    const spa = new URL(page.url()).origin;
+    expect(a1.origin, "session A's editor moves to its own origin").not.toBe(spa);
+    expect(b1.origin, "session B's editor moves to its own origin").not.toBe(spa);
     expect(a1.origin, "two sessions' editors must not share an origin").not.toBe(b1.origin);
-    expect(new URL(a1.frameUrl).pathname, "the editor owns its origin's root").toBe("/");
 
     // The partition is real: B cannot see the value A wrote, because it is a
     // different origin and the browser keeps their storage apart.
@@ -11445,17 +11444,15 @@ test("vscode tab (#2743): one session's editor state is readable in another's on
       "session B's editor must NOT see session A's state once each session owns an origin",
     ).toBeNull();
 
-    // ---- 3. STABILITY: the origin must survive a daemon restart --------------------
-    // The whole reason the editor cannot reuse the web-tab derivation: that label is
-    // keyed on an in-memory secret, so a restart would hand the editor a brand-new
-    // origin and therefore an empty IndexedDB — fixing a leak by destroying the same
-    // data. Re-resolving the origin must yield the SAME name.
+    // ---- 3. STABILITY: re-opening keeps the origin and its state ------------------
+    // A session keeps its port (the allocation is persisted, across restarts too),
+    // so re-opening must land on the SAME origin, with the state written there.
     const a2 = await openEditor(SA);
     expect(a2.origin, "a session's editor origin must be stable, not per-render").toBe(a1.origin);
     const kept = await inEditor(a2.origin, ([k]) => window.localStorage.getItem(k));
     expect(kept, "and its state must still be there").toBe(PROBE_VALUE + "_ON_A");
   } finally {
-    setPreview("");
+    setPool("off");
     // Delete session rather than archive: these sessions exist only for this test, and killing
     // prunes their worktrees and branches so nothing is left for later tests to trip
     // over. Best-effort — a cleanup failure must not mask the assertion that ran.

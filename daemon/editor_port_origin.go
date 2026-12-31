@@ -34,7 +34,7 @@ import (
 //
 //	https://<front-door hostname>:<session's port>
 //
-// The allocation is persisted (editor-origin-ports.json beside editor-origin-secret)
+// The allocation is persisted (editor-origin-ports.json in the af home)
 // so a session keeps its port, and with it its IndexedDB, across daemon restarts.
 // The daemon binds each allocated port on LOOPBACK ONLY; the operator exposes the
 // same ports (tailscale serve --https=<port> 127.0.0.1:<port>), exactly as the
