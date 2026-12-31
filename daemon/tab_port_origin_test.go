@@ -833,3 +833,76 @@ func TestTabPort_ASpentBootstrapWithTheKeyEntersAgain(t *testing.T) {
 	keyB, _, _ := f.bootstrap(t, f.tabB, f.portB)
 	assert.Equal(t, http.StatusForbidden, f.get(f.portA, replay, &http.Cookie{Name: key.Name, Value: keyB.Value}).Code)
 }
+
+// #8972: web tabs opened and closed one after another reuse one port rather
+// than each using up a clean one, so an editor still gets a clean port after
+// them, and the reused port clears the previous tab's storage.
+func TestTabPort_WebTabsOpenedAndClosedInTurnReuseOnePort(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9107")
+	used := map[int]bool{}
+	var prevPort int
+	var prevEpoch *http.Cookie
+	for i := range 10 {
+		// A tab id the session does not have: closed as soon as it has its port.
+		owner := webTabPortOwner(f.sid, fmt.Sprintf("%016d", i))
+		port, err := f.m.tabPortFor(f.cs, owner)
+		require.NoError(t, err)
+		used[port] = true
+		tok, err := f.m.editorPorts.mintBootstrap(owner)
+		require.NoError(t, err)
+		var cookies []*http.Cookie
+		if prevEpoch != nil {
+			require.Equal(t, prevPort, port)
+			cookies = append(cookies, prevEpoch)
+		}
+		rec := f.get(port, editorPortBootstrapPath+"?t="+url.QueryEscape(tok), cookies...)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Header().Get("Clear-Site-Data"), "storage", "tab %d enters through the clear page", i)
+		prevPort, prevEpoch = port, editorPortCookie(rec, editorPortEpochCookieName(port))
+		require.NotNil(t, prevEpoch)
+	}
+	assert.Len(t, used, 1, "ten closed web tabs, one port: %v", used)
+	f.m.editorPorts.mu.Lock()
+	assert.Len(t, f.m.editorPorts.webServed, 3, "tabs A and B, and the one reused port")
+	f.m.editorPorts.mu.Unlock()
+
+	ed, err := f.m.tabPortFor(f.cs, f.sid)
+	require.NoError(t, err)
+	assert.False(t, f.m.editorPorts.webServed[ed], "the editor gets a clean port")
+}
+
+// Which owner a web tab takes a port back from (#8972): a closed tab's before an
+// archived session's, then the longest idle, then pool order; never a live
+// owner's, its own, one outside the pool, or one of the other kind of port.
+func TestTabPort_WebTabVictimOrder(t *testing.T) {
+	e := newEditorPortOrigins()
+	e.alloc = map[string]int{
+		"live": 9100, "archived-old": 9101, "closed-recent": 9102, "closed-old": 9103,
+		"closed-clean": 9104, "closed-outside": 9200, "self": 9105,
+	}
+	for _, p := range []int{9100, 9101, 9102, 9103, 9105, 9200} {
+		e.webServed[p] = true
+	}
+	e.lastUsed = map[int]int64{9101: 1, 9102: 50, 9103: 10, 9105: 0}
+	rank := map[string]int{"live": 0, "archived-old": 2, "closed-recent": 1, "closed-old": 1,
+		"closed-clean": 1, "closed-outside": 1, "self": 1}
+	inPool := map[int]bool{}
+	for p := 9100; p <= 9107; p++ {
+		inPool[p] = true
+	}
+	pick := func() string { return e.webTabVictimLocked(rank, inPool, "self", true) }
+	assert.Equal(t, "closed-old", pick(), "longest idle closed tab")
+	delete(e.alloc, "closed-old")
+	assert.Equal(t, "closed-recent", pick(), "a closed tab before an archived session")
+	delete(e.alloc, "closed-recent")
+	assert.Equal(t, "archived-old", pick())
+	delete(e.alloc, "archived-old")
+	assert.Empty(t, pick(), "never a live owner's, its own, or one outside the pool")
+	assert.Equal(t, "closed-clean", e.webTabVictimLocked(rank, inPool, "self", false))
+
+	// A port's answers keep it recent.
+	f := newWebTabPortFixture(t, "9100-9103")
+	f.m.editorPorts.lastUsed[f.portA] = 0
+	f.get(f.portA, "/")
+	assert.NotZero(t, f.m.editorPorts.lastUsed[f.portA])
+}

@@ -8,6 +8,22 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## Web tabs reuse their ports (#8972)
+
+- A new web tab now reuses a pool port that has already served a web tab before
+  it takes a clean one: a free one, else the port of a closed tab, else of an
+  archived session, the longest idle first. Before, a closed tab kept its port
+  until the pool was full, so every web tab ever opened took one more port, and
+  after about 32 of them (the default pool) every new VS Code tab fell back to
+  the shared address.
+- An editor still never takes a port that has served a web tab, and af still
+  remembers every such port.
+- An install that has already used up its clean ports is not helped. Move the
+  pool to a new range, for example
+  `af config set network.tab_origin_ports 25000-25031` on the same machine (for a
+  remote viewer, expose the new ports too). Each tab's browser storage starts
+  empty once, because its address changes.
+
 ## Web tabs stop using the preview listener (#8960)
 
 - `network.preview_listen_addr` now serves VS Code tabs only. A web tab uses its

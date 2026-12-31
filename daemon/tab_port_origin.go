@@ -124,21 +124,86 @@ func (m *Manager) localWebTabPortRefusal(sessionID, tabID string) error {
 	return nil
 }
 
-// portOwnerReclaimable reports whether owner's port may be taken back when the
-// pool is full: its session is gone or archived, or (a web tab) the tab is gone.
-// A live tab's port is never taken, whatever its kind, so neither previews nor
-// editors can starve the other; whoever asks last falls back to the mirror.
-func (m *Manager) portOwnerReclaimable(owner string) bool {
-	if sid, tabID, ok := parseWebTabPortOwner(owner); ok {
-		inst := m.trackedStreamSession(sid)
-		if inst == nil || inst.GetLiveness() == session.LiveArchived {
-			return true
-		}
-		kind, _, found := inst.TabTargetByID(tabID)
-		return !found || kind != session.TabKindWeb
+// portOwnerReclaimable reports whether owner's port may be taken back: its
+// session is gone or archived, or (a web tab) the tab is gone. A live tab's port
+// is never taken, whatever its kind, so neither previews nor editors can starve
+// the other; whoever asks last falls back to the mirror. archived says the owner
+// is an archived session's, which can come back and expect its page's storage,
+// so a web tab takes such a port only after a closed tab's (#8972).
+func (m *Manager) portOwnerReclaimable(owner string) (ok, archived bool) {
+	sid, tabID, isWeb := parseWebTabPortOwner(owner)
+	if !isWeb {
+		sid = owner
 	}
-	inst := m.trackedStreamSession(owner)
-	return inst == nil || inst.GetLiveness() == session.LiveArchived
+	inst := m.trackedStreamSession(sid)
+	if inst == nil {
+		return true, false
+	}
+	if isWeb {
+		if kind, _, found := inst.TabTargetByID(tabID); !found || kind != session.TabKindWeb {
+			return true, false
+		}
+	}
+	archived = inst.GetLiveness() == session.LiveArchived
+	return archived, archived
+}
+
+// reclaimRank is how early tabPortFor takes back an owner's port: 0 never (a
+// live owner), 1 a closed tab or gone session, 2 an archived session.
+func (m *Manager) reclaimRank(owner string) int {
+	switch ok, archived := m.portOwnerReclaimable(owner); {
+	case !ok:
+		return 0
+	case archived:
+		return 2
+	}
+	return 1
+}
+
+// webTabVictimLocked picks the owner whose port a web tab takes back (#8972):
+// one of the current pool, reclaimable, not self, whose port has (served) or has
+// not served a web tab. A closed tab's port before an archived session's, then
+// the longest idle (lastUsed), then pool order. "" when there is none.
+func (e *editorPortOrigins) webTabVictimLocked(rank map[string]int, inPool map[int]bool, self string, served bool) string {
+	victim := ""
+	for id, p := range e.alloc {
+		if rank[id] == 0 || id == self || !inPool[p] || e.webServed[p] != served {
+			continue
+		}
+		if victim == "" || e.reclaimsBefore(rank, id, victim) {
+			victim = id
+		}
+	}
+	return victim
+}
+
+func (e *editorPortOrigins) reclaimsBefore(rank map[string]int, a, b string) bool {
+	if rank[a] != rank[b] {
+		return rank[a] < rank[b]
+	}
+	pa, pb := e.alloc[a], e.alloc[b]
+	if e.lastUsed[pa] != e.lastUsed[pb] {
+		return e.lastUsed[pa] < e.lastUsed[pb]
+	}
+	return pa < pb
+}
+
+// takeBackLocked withdraws owner's port, to be given out again, and returns it.
+func (e *editorPortOrigins) takeBackLocked(owner string) int {
+	p := e.alloc[owner]
+	delete(e.alloc, owner)
+	e.freed[p] = e.now().Unix()
+	e.dropServerLocked(p)
+	return p
+}
+
+// touch records that port answered a request, for webTabVictimLocked. In memory
+// only: after a restart every port counts as idle since then. A closed tab's page
+// still polling its port keeps it recent, which is the port worth reusing last.
+func (e *editorPortOrigins) touch(port int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lastUsed[port] = e.now().UnixNano()
 }
 
 // poolPortCrossOriginRefusal is the gate every pool port runs before anything is
