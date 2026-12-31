@@ -356,6 +356,7 @@ func mailExitCode(err error) int {
 // store's own refusals, wrapped or not.
 var mailRefusalLeads = []string{
 	daemon.MailUnknownRecipientLead,
+	daemon.MailStartingRecipientLead,
 	daemon.MailEmptyGroupLead,
 	daemon.MailBadRequestLead,
 	daemon.MailForeignMailboxLead,
