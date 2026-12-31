@@ -398,7 +398,8 @@ var fromInstanceDataForRefresh = session.FromInstanceDataWithContext
 // loadRestoreContext is the context a daemon load materializes a row of repoID
 // through: rc when the refresh primed one, else a fresh load context, either
 // way carrying the write that makes a staged conversation replacement durable
-// before its re-spawn (#7209 review R2-1). The write is the loader's own,
+// before its re-spawn (#7209 review R2-1), and naming the file each row it
+// builds is pinned to (#8861). The write is the loader's own,
 // persistInstanceData, which is safe under m.mu and keys the row by title and
 // stable id, so it lands on the record being loaded.
 func loadRestoreContext(repoID string, rc *session.RestoreContext) *session.RestoreContext {
@@ -408,6 +409,9 @@ func loadRestoreContext(repoID string, rc *session.RestoreContext) *session.Rest
 	rc.SetPersistBeforeRespawn(func(i *session.Instance) error {
 		return persistInstanceData(repoID, i.ToInstanceData())
 	})
+	// Every row it builds keeps the key of the file it was read from, the same
+	// key its daemon map entry and targeted writes use (#8861).
+	rc.SetStorageRepoID(repoID)
 	return rc
 }
 

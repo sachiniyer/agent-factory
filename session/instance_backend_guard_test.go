@@ -83,7 +83,7 @@ var backendReadersUnderLock = map[string]bool{
 	"toInstanceDataLocked":          true,
 	"previewTabSnapshotByID":        true,
 	"FromInstanceData":              true,
-	"FromInstanceDataWithContext":   true, // the same constructor body; FromInstanceData delegates to it (#6446)
+	"fromInstanceDataWithContext":   true, // the same constructor body; FromInstanceData and FromInstanceDataWithContext delegate to it (#6446, #8861)
 	"ReattachSandbox":               true,
 	"RemoteRuntimeUnbound":          true,
 	"PushCredentialPlacement":       true,

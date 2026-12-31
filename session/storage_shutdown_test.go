@@ -1,13 +1,16 @@
 package session
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -178,39 +181,60 @@ func TestShutdownCheckpointNotesTheWaitForASessionUnderLock(t *testing.T) {
 	require.Equal(t, "sealing 2 sessions against new archives", rest[0], "the sealing work resumes as its own step once the lock is taken")
 }
 
-// TestShutdownCheckpointProbesEachWorkspacePathOnce (#8861): a stop with 6,173
-// archived rows spent 3.9 s in what was logged as sealing. The seal is a flag
-// per row; the time went to grouping, which ran a git probe for every unpinned
-// worktree-less row. The probe now runs once per distinct workspace path in a
-// save, every row is still sealed and written, and the grouping is its own step.
-func TestShutdownCheckpointProbesEachWorkspacePathOnce(t *testing.T) {
+// loadFromFile builds rows the way the daemon's loader does: through a
+// RestoreContext that names the instances/<repoID> file they were read from.
+func loadFromFile(t *testing.T, fileID string, rows []InstanceData) []*Instance {
+	t.Helper()
+	rc := NewLoadRestoreContext()
+	rc.SetStorageRepoID(fileID)
+	var out []*Instance
+	for _, d := range rows {
+		inst, err := FromInstanceDataWithContext(d, rc)
+		require.NoError(t, err)
+		out = append(out, inst)
+	}
+	return out
+}
+
+func archivedRemoteRow(n int, path string) InstanceData {
+	return InstanceData{
+		ID: fmt.Sprintf("archived-%d", n), Title: fmt.Sprintf("archived-%d", n), Path: path,
+		Program: "claude", Status: Archived, Liveness: LiveArchived, BackendType: "docker",
+		Branch: fmt.Sprintf("af/archived-%d", n), CreatedAt: time.Now(),
+	}
+}
+
+// TestShutdownCheckpointKeepsLoadedRowsInTheirFileWhenGitFails (#8861): a stop
+// with 6,173 archived rows spent 3.9 s in what was logged as sealing. The
+// seal is a flag per row; the time went to grouping, which ran a git probe for
+// every unpinned worktree-less row, and a probe that failed fell back to the
+// raw-path hash and moved the row into another project's file. A row the
+// loader read from a file is now pinned to it: the final save probes nothing,
+// and with git failing outright every row is still sealed and written back
+// to the file it came from.
+func TestShutdownCheckpointKeepsLoadedRowsInTheirFileWhenGitFails(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-	repoA, repoB := t.TempDir(), t.TempDir()
-	probes := map[string]int{}
+	gitRepo := t.TempDir()
+	require.NoError(t, exec.Command("git", "init", "-q", gitRepo).Run())
+	sub := filepath.Join(gitRepo, "sub")
+	require.NoError(t, os.MkdirAll(sub, 0o755))
+	fileID := RepoIDForStoragePath(gitRepo)
+	require.NotEqual(t, config.RepoIDFromRoot(sub), fileID, "anti-vacuous: the fallback key for the subdirectory is another file")
+
+	probes := 0
 	unwrapped := storagePathRepoID
 	storagePathRepoID = func(path string) string {
-		probes[path]++
-		return unwrapped(path)
+		probes++
+		return config.RepoIDFromRoot(path) // what a failed git probe falls back to
 	}
 	t.Cleanup(func() { storagePathRepoID = unwrapped })
 
-	var instances []*Instance
-	for n := 0; n < 60; n++ {
-		path := repoA
-		if n%3 == 0 {
-			path = repoB
-		}
-		inst, err := FromInstanceData(InstanceData{
-			ID: fmt.Sprintf("archived-%d", n), Title: fmt.Sprintf("archived-%d", n), Path: path,
-			Program: "claude", Status: Archived, Liveness: LiveArchived, BackendType: "docker",
-			Branch: fmt.Sprintf("af/archived-%d", n), CreatedAt: time.Now(),
-		})
-		require.NoError(t, err)
-		require.Empty(t, inst.GetRepoPath(), "anti-vacuous: the row has no worktree, so its key needs the probe")
-		instances = append(instances, inst)
+	var rows []InstanceData
+	for n := 0; n < 40; n++ {
+		rows = append(rows, archivedRemoteRow(n, sub))
 	}
-	alive := makeAliveInstance("alive", repoA)
-	instances = append(instances, alive)
+	instances := loadFromFile(t, fileID, rows)
+	require.Empty(t, instances[0].GetRepoPath(), "anti-vacuous: the row has no worktree, so an unpinned key needs the probe")
 
 	state := newMockStorage()
 	storage, err := NewStorage(state, "")
@@ -218,24 +242,28 @@ func TestShutdownCheckpointProbesEachWorkspacePathOnce(t *testing.T) {
 	var steps []string
 	require.NoError(t, storage.SaveInstancesForShutdown(instances, func(step string) { steps = append(steps, step) }))
 
-	require.Equal(t, map[string]int{repoA: 1, repoB: 1}, probes, "one probe per workspace path, not per row")
-	require.Equal(t, "sealing 61 sessions against new archives", steps[0])
-	require.Equal(t, "grouping 61 sessions by project", steps[1])
+	require.Zero(t, probes, "a loaded row probes nothing at stop")
+	require.Equal(t, "sealing 40 sessions against new archives", steps[0])
+	require.Equal(t, "grouping 40 sessions by project", steps[1])
 	for _, inst := range instances {
 		inst.mu.RLock()
 		sealed := inst.archiveCheckpointSealed
 		inst.mu.RUnlock()
 		require.True(t, sealed, "%s was not sealed", inst.Title)
 	}
-	require.Len(t, readDisk(t, state, repoA), 41)
-	require.Len(t, readDisk(t, state, repoB), 20)
+	var written []InstanceData
+	require.NoError(t, json.Unmarshal(state.data[fileID], &written))
+	require.Len(t, written, 40, "every row is written back to the file it came from")
+	require.Len(t, state.data, 1, "no row moved into another file: %v", maps.Keys(state.data))
 }
 
-// TestStorageKeyIsUnchangedByThePerSaveProbeMemo (#8861): reusing one git
-// probe per workspace path must give every row exactly the key the per-row
-// resolution gave it — for rows inside a repository, in its subdirectory,
-// outside any repository, with a recorded worktree root, and already pinned.
-func TestStorageKeyIsUnchangedByThePerSaveProbeMemo(t *testing.T) {
+// TestStorageKeyOfALoadedRowIsItsFile (#8861): pinning at load leaves every
+// row's key what it was whenever the row sat in the file its path resolves
+// to — inside a repository, in its subdirectory, outside any repository, with
+// a recorded worktree root — and where the two disagree the row stays in its
+// file, the key every targeted write already uses for it. A row built without
+// a loader context, and a fresh row, still resolve as before.
+func TestStorageKeyOfALoadedRowIsItsFile(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	gitRepo := t.TempDir()
 	require.NoError(t, exec.Command("git", "init", "-q", gitRepo).Run())
@@ -243,32 +271,14 @@ func TestStorageKeyIsUnchangedByThePerSaveProbeMemo(t *testing.T) {
 	require.NoError(t, os.MkdirAll(sub, 0o755))
 	plain := t.TempDir()
 
-	build := func() []*Instance {
-		var out []*Instance
-		for n, path := range []string{gitRepo, sub, plain, gitRepo, sub, plain, filepath.Join(plain, "gone")} {
-			inst, err := FromInstanceData(InstanceData{
-				ID: fmt.Sprintf("remote-%d", n), Title: fmt.Sprintf("remote-%d", n), Path: path,
-				Program: "claude", Status: Archived, Liveness: LiveArchived, BackendType: "docker",
-				CreatedAt: time.Now(),
-			})
-			require.NoError(t, err)
-			out = append(out, inst)
-		}
-		out = append(out, makeAliveInstance("local-git", gitRepo), makeAliveInstance("local-plain", plain))
-		pinned := makeAliveInstance("pinned", plain)
-		pinned.PinStorageRepoID("pinned-key")
-		return append(out, pinned)
+	rows := []InstanceData{archivedRemoteRow(0, gitRepo), archivedRemoteRow(1, sub), archivedRemoteRow(2, plain), archivedRemoteRow(3, filepath.Join(plain, "gone"))}
+	for _, d := range rows {
+		unloaded, err := FromInstanceData(d)
+		require.NoError(t, err)
+		derived := unloaded.repoIDForStorage()
+		require.Equal(t, derived, loadFromFile(t, derived, []InstanceData{d})[0].repoIDForStorage(), d.Path)
+		require.Equal(t, "the-file", loadFromFile(t, "the-file", []InstanceData{d})[0].repoIDForStorage(), d.Path)
 	}
-
-	want := map[string]string{}
-	for _, inst := range build() {
-		want[inst.Title] = inst.repoIDForStorage()
-	}
-	require.NotEqual(t, want["remote-0"], want["remote-2"], "anti-vacuous: the probe tells a repository from a plain path")
-	require.Equal(t, want["remote-0"], want["remote-1"], "anti-vacuous: a subdirectory resolves to its repository")
-
-	pathIDs := map[string]string{}
-	for _, inst := range build() {
-		require.Equal(t, want[inst.Title], inst.repoIDForStorageResolving(pathIDs), inst.Title)
-	}
+	fresh := makeAliveInstance("fresh", gitRepo)
+	require.Equal(t, config.RepoIDFromRoot(filepath.Clean(gitRepo)), fresh.repoIDForStorage(), "a fresh row with a worktree root still hashes it")
 }

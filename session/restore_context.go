@@ -43,6 +43,9 @@ type RestoreContext struct {
 	// durable before its re-spawn (SetPersistBeforeRespawn); nil when the
 	// loader brought none.
 	persistBeforeRespawn func(*Instance) error
+	// storageRepoID is the instances/<repoID> file the loads reading through
+	// this context came from (SetStorageRepoID); "" when the loader named none.
+	storageRepoID string
 
 	mu    sync.Mutex
 	repos map[string]*repoMemo
@@ -101,6 +104,28 @@ func (c *RestoreContext) SetPersistBeforeRespawn(persist func(*Instance) error) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.persistBeforeRespawn = persist
+}
+
+// SetStorageRepoID names the instances/<repoID> file the loads reading through
+// c came from. Each row a load builds is pinned to it, so later checkpoints
+// write the row back to that file, as every targeted write already does, and
+// never re-derive the key from the row's path (#8861). Without it, the final
+// save probed git once per worktree-less row at every stop, and a probe that
+// failed moved the row into another project's file.
+func (c *RestoreContext) SetStorageRepoID(repoID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.storageRepoID = repoID
+}
+
+// storageRepoIDOf is SetStorageRepoID's file, or "".
+func (c *RestoreContext) storageRepoIDOf() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.storageRepoID
 }
 
 // persistBeforeRespawnFn is SetPersistBeforeRespawn's write, or nil.

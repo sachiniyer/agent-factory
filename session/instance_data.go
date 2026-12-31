@@ -369,7 +369,18 @@ func FromInstanceData(data InstanceData) (*Instance, error) {
 // FromInstanceDataWithContext is FromInstanceData for a caller restoring many
 // sessions at once: rc shares the repo/config resolution of the batch so the
 // restores stop repeating it per session (#6446). A nil rc is FromInstanceData.
+//
+// A row loaded through a context that names its file (SetStorageRepoID) is
+// pinned to that file's key (#8861).
 func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instance, error) {
+	instance, err := fromInstanceDataWithContext(data, rc)
+	if instance != nil {
+		instance.PinStorageRepoID(rc.storageRepoIDOf())
+	}
+	return instance, err
+}
+
+func fromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instance, error) {
 	data = noteHostLayout(data.RestoreArchiveRollbackFence())
 	// ForStorage publishes an ordinary sandbox row's RuntimeCleanup under a
 	// projected RuntimeCleanupStateUnknown=true so a binary rolled back to the
