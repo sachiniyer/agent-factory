@@ -403,13 +403,6 @@ func cleanWebTabTokenBootstrap(w http.ResponseWriter, r *http.Request) bool {
 	return cleanBootstrapToken(w, r, webtabTokenQueryParam, webtabTokenCookie, webtabPathPrefix)
 }
 
-// afCredentialQueryParams is the full set of private query params any af auth gate
-// will accept as a bearer: the daemon's (af_webtab_token) and the preview origin's
-// (af_preview_token). The clean-before-render sanitizer must scrub EVERY one of
-// them from the URL it redirects to, not just the one the current flow authorized
-// on — see cleanBootstrapToken. This is the webtab_url.go rule ("the STRIPPED set
-// must cover everything the AUTH GATE would ACCEPT") applied to the redirect URL,
-// which is the surface #2400 is actually about.
 // previewTokenCookie and previewTokenQueryParam are the RETIRED preview-credential
 // transports (#1856 step 3a). Nothing mints or accepts either any more, but both
 // names are still scrubbed from anything travelling toward a previewed dev server:
@@ -418,6 +411,14 @@ func cleanWebTabTokenBootstrap(w http.ResponseWriter, r *http.Request) bool {
 const previewTokenCookie = "af_preview_token"     //nolint:gosec // cookie name, not a credential
 const previewTokenQueryParam = "af_preview_token" //nolint:gosec // query-param name, not a credential
 
+// afCredentialQueryParams is every private query param any af auth gate has ever
+// accepted as a bearer: the daemon's (af_webtab_token, still accepted) and the
+// retired preview origin's (af_preview_token, now only stripped). The
+// clean-before-render sanitizer must scrub EVERY one of them from the URL it
+// redirects to, not just the one the current flow authorized on — see
+// cleanBootstrapToken. This is the webtab_url.go rule ("the STRIPPED set must
+// cover everything the AUTH GATE would ACCEPT") applied to the redirect URL, which
+// is the surface #2400 is actually about.
 var afCredentialQueryParams = []string{webtabTokenQueryParam, previewTokenQueryParam}
 
 // cleanBootstrapToken is the #2400 clean-before-render primitive, shared by the
