@@ -27,6 +27,7 @@ type upstreamRecorder struct {
 	srv     *httptest.Server
 	cookies []string
 	queries []string
+	paths   []string
 	headers []http.Header
 }
 
@@ -37,6 +38,7 @@ func newUpstreamRecorder(t *testing.T, body string) *upstreamRecorder {
 		u.mu.Lock()
 		u.cookies = append(u.cookies, r.Header.Get("Cookie"))
 		u.queries = append(u.queries, r.URL.RawQuery)
+		u.paths = append(u.paths, r.URL.EscapedPath())
 		u.headers = append(u.headers, r.Header.Clone())
 		u.mu.Unlock()
 		// What a careless or hostile dev server might answer: a grant to everyone,
@@ -189,6 +191,37 @@ func TestTabPort_WebTabIsServedOnItsOwnOriginWithoutAfCredentials(t *testing.T) 
 		}
 	}
 	assert.Equal(t, []string{"app"}, names)
+}
+
+// What a web tab's pool port forwards (#8960 moved these from the *.localhost
+// preview origin, which no longer serves web tabs): the path verbatim at the dev
+// server's own root, an encoded ".." refused, and the page's own Origin and
+// Referer rewritten to the target's address.
+func TestTabPort_ForwardsThePathVerbatimAndRewritesItsOwnOrigin(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	key, epoch, _ := f.bootstrap(t, f.tabA, f.portA)
+	for _, path := range []string{"/assets/app.js", "/files/a%2Fb.txt", "/assets/bundle..js"} {
+		require.Equal(t, http.StatusOK, f.get(f.portA, path, key, epoch).Code, path)
+	}
+	assert.Equal(t, http.StatusBadRequest, f.get(f.portA, "/%2E%2E%2Fsecret", key, epoch).Code,
+		"an encoded .. segment is refused, not forwarded")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/save", strings.NewReader("{}"))
+	req.Host = "example.com"
+	req.Header.Set("Origin", "http://example.com")
+	req.Header.Set("Referer", "http://example.com/app/page?doc=1")
+	require.Equal(t, http.StatusOK, f.do(f.portA, req, key, epoch).Code)
+
+	target, err := url.Parse(f.upA.srv.URL)
+	require.NoError(t, err)
+	f.upA.mu.Lock()
+	defer f.upA.mu.Unlock()
+	require.Len(t, f.upA.paths, 4, "the refused path never reached the dev server")
+	assert.Equal(t, []string{"/assets/app.js", "/files/a%2Fb.txt", "/assets/bundle..js", "/api/save"}, f.upA.paths)
+	last := f.upA.headers[len(f.upA.headers)-1]
+	assert.Equal(t, "http://"+target.Host, last.Get("Origin"))
+	assert.Equal(t, "http://"+target.Host+"/app/page?doc=1", last.Get("Referer"))
+	assert.Equal(t, target.Host, last.Get("X-Forwarded-Host"))
 }
 
 func TestTabPort_AnotherTabsOrAnEditorsKeyIsRefused(t *testing.T) {

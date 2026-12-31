@@ -1894,9 +1894,10 @@ export class SplitView {
         openTo = "";
       }
       if (previewSrcOnce === null) {
-        // Which origin of its own this tab gets, if any (tab_origin.ts ownOrigin): the
-        // preview listener's *.localhost one for a same-machine viewer, else a port of
-        // network.tab_origin_ports (#8816; W5.2 for an editor). Resolved in the lazy
+        // Which origin of its own this tab gets, if any (tab_origin.ts ownOrigin): for
+        // an editor, the preview listener's *.localhost one for a same-machine viewer;
+        // else, and always for a web tab (#8960), a port of network.tab_origin_ports
+        // (#8816; W5.2 for an editor). Resolved in the lazy
         // chunk, and every failure, a chunk that will not load included, keeps the
         // mirror: this path only ever improves on it.
         previewSrcOnce = mayUsePreviewOrigin && !this.archived

@@ -28,6 +28,7 @@ test("the blocked hint names the cause and the commands for this machine", () =>
   const off = blockedNotice("");
   assert.equal(off.kind, "blocked");
   assert.match(off.text, /no origin of its own/);
+  assert.match(off.text, /preview_listen_addr no longer serves web tabs/, "#8960: a viewer who relied on it is told why");
   assert.equal(off.commands[0], "af config set network.tab_origin_ports 9100-9119");
   assert.match(off.commands[1], /tailscale serve/);
   const set = blockedNotice("9300-9301");
@@ -162,6 +163,23 @@ test("#8944: a same-machine editor with no preview origin asks for a pool port",
   void ownOrigin({ ...rest, sameMachine: true });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(urls, ["/v1/preview-auth?session=s%201&tab=t1", "/v1/editor-origin?session=s%201"]);
+});
+
+test("#8960: a same-machine web tab never asks for a preview origin, only its pool port", async (t) => {
+  const urls: string[] = [];
+  const g = globalThis as { fetch: unknown };
+  const prev = g.fetch;
+  g.fetch = async (url: string): Promise<Response> => {
+    urls.push(url);
+    return { ok: false, status: 404, json: async () => ({ data: null, error: { message: "off" } }) } as unknown as Response;
+  };
+  t.after(() => {
+    g.fetch = prev;
+  });
+  const { reachable: _r, ...rest } = opts();
+  void _r;
+  assert.deepEqual(await ownOrigin({ ...rest, sameMachine: true }), { src: "", open: "", notice: null, bootstrap: false });
+  assert.deepEqual(urls, ["/v1/tab-origin?session=s%201&tab=t1"]);
 });
 
 // Last in the file's pool tests: it sets the page-lifetime flag.

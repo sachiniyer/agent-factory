@@ -25,7 +25,7 @@ import (
 // resp.Result.Warnings). They mirror the control-plane regression suite in
 // config_apply_exposure_rebind_bug_test.go, and the assertion isolates the PREVIEW
 // notice from the control-plane one: it matches the preview-specific phrase
-// "web-tab preview origin" (which never appears in a control-plane notice), NOT the
+// "VS Code preview origin" (which never appears in a control-plane notice), NOT the
 // shared "reachable from the network" phrase that both ListenerExposureNotice and
 // PreviewListenerExposureNotice carry — so a preview-specific assertion is never
 // silently satisfied by a control-plane notice, which is exactly the gap a matcher on
@@ -33,12 +33,12 @@ import (
 
 // previewNotice returns the save-response warning carrying the preview-listener
 // exposure-advisory text, or "" if none is present. It matches the preview-specific
-// phrase "web-tab preview origin" (exclusive to config.PreviewListenerExposureNotice),
+// phrase "VS Code preview origin" (exclusive to config.PreviewListenerExposureNotice),
 // so it cannot be satisfied by a control-plane ListenerExposureNotice — the two notices
 // share "reachable from the network", but only the preview one names the web-tab origin.
 func previewNotice(warnings []string) string {
 	for _, w := range warnings {
-		if strings.Contains(w, "web-tab preview origin") {
+		if strings.Contains(w, "VS Code preview origin") {
 			return w
 		}
 	}

@@ -106,7 +106,7 @@ const noWebShellMessage = "this is an af agent-server (a headless single-workspa
 // never advertise the control plane, nor call itself an "agent-server". It
 // discloses only that this is the preview origin and that its addresses come from
 // the UI: no control-plane address, no state, no hint about what is running.
-const noPreviewContentMessage = "this is the af web-tab preview origin; it serves web-tab previews only, " +
+const noPreviewContentMessage = "this is the af preview origin; it serves VS Code tabs only, " +
 	"each on its own hostname handed out by the af web UI. There is nothing to browse at this address."
 
 // noWebShellHandler wraps the authed API handler for listeners that serve NO

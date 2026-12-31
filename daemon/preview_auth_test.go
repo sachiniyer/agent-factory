@@ -5,24 +5,21 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
-// The web-tab preview origin's CREDENTIAL (#1856 steps 2-3). The per-tab credential
-// is the origin's own unguessable hostname (previewTabHostLabel), vended by
-// GET /v1/preview-auth on the control listener. These tests pin the credential
-// SEPARATION (the daemon bearer never authorizes the preview origin, and vice
-// versa), the vending endpoint's auth + selector + bound-only contract, and the
-// secret's ephemerality. The origin model itself — routing, isolation, the proxy —
-// is pinned in preview_origin_test.go.
+// The preview origin's CREDENTIAL (#1856 steps 2-3; VS Code tabs only since #8960).
+// The credential is the origin's own unguessable hostname (editorOriginLabel),
+// vended by GET /v1/preview-auth on the control listener. These tests pin the
+// credential SEPARATION (the daemon bearer never authorizes the preview origin, and
+// vice versa) and the vending endpoint's auth + selector + bound-only contract. No
+// code-server runs on a test box, so "past the gate" is proved by reaching the
+// editor's own notice (pastPreviewGate).
 
 // startPreviewDaemon brings up a daemon with the preview listener enabled on an
 // ephemeral port and returns the manager, the preview bound address, and the
@@ -37,16 +34,24 @@ func startPreviewDaemon(t *testing.T) (m *Manager, previewAddr, controlAddr, sid
 // auth is actually exercised rather than short-circuited by the tokenless-loopback
 // default.
 //
-// It seeds a REAL web tab, because /v1/preview-auth now mints an origin only for a
-// live iframe tab: a synthetic (session, tab) pair would be refused, which is the
-// point of that guard rather than an inconvenience to work around.
+// It seeds a REAL VS Code tab and returns its id, because /v1/preview-auth mints an
+// origin only for a live editor tab: a synthetic (session, tab) pair would be
+// refused, which is the point of that guard rather than an inconvenience to work
+// around.
 func startPreviewDaemonTuned(t *testing.T, tune func(*config.Config)) (m *Manager, previewAddr, controlAddr, sid, tid string) {
 	t.Helper()
 	upstream := echoUpstream(t, "auth")
-	m, sid, tabIDs := newPreviewDaemonWithTabs(t, tune, upstream.URL)
+	m, sid, _ = newPreviewDaemonWithTabs(t, tune, upstream.URL)
 	listeners := m.lifecycle.snapshot().listeners
 	require.True(t, listeners.PreviewBound, "the preview listener must bind for these tests")
-	return m, listeners.PreviewBoundAddr, listeners.TCPBoundAddr, sid, tabIDs[0]
+	return m, listeners.PreviewBoundAddr, listeners.TCPBoundAddr, sid, addVSCodeTab(t, m, sid)
+}
+
+// pastPreviewGate reports whether a preview-origin answer came from past the gate:
+// the editor's own notice (no code-server runs on a test box), not the expired page.
+func pastPreviewGate(body string) bool {
+	return !strings.Contains(body, "Preview address expired") &&
+		(strings.Contains(body, "VS Code") || strings.Contains(body, "code-server"))
 }
 
 // noRedirectClient inspects a redirect itself rather than following it.
@@ -78,8 +83,8 @@ func previewHostStatus(t *testing.T, client *http.Client, previewAddr, host, pat
 	return resp.StatusCode
 }
 
-// previewHostOf returns the Host header addressing tab (sid, tid)'s preview origin
-// on previewAddr: the tab's minted label plus the listener's real port.
+// previewHostOf returns the Host header addressing editor tab (sid, tid)'s preview
+// origin on previewAddr: the session's minted label plus the listener's real port.
 func previewHostOf(t *testing.T, m *Manager, previewAddr, sid, tid string) string {
 	t.Helper()
 	origin := previewOriginFor(m, sid, tid)
@@ -115,7 +120,7 @@ func TestPreviewGate_RejectsUnmintedAndForeignHosts(t *testing.T) {
 
 	// A well-formed label this daemon never minted (it hashes under another secret):
 	// refused at the gate, and refused as a rendered notice because a pane shows it.
-	unminted := previewTabHostLabel("some-other-daemons-secret", "s1", "t1") + previewHostSuffix + ":" + port
+	unminted := editorOriginLabel("some-other-daemons-secret", "s1") + previewHostSuffix + ":" + port
 	unmintedResp := previewHostGet(t, client, previewAddr, unminted, "/")
 	unmintedBody := readAllString(t, unmintedResp)
 	require.NotContains(t, unmintedBody, "server=auth",
@@ -130,16 +135,16 @@ func TestPreviewGate_RejectsUnmintedAndForeignHosts(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, resp.StatusCode,
 			"a host with no af-shaped label must get the explanatory 404, not a bare 401 about a bearer token: %q", host)
 		body := readAllString(t, resp)
-		require.Contains(t, body, "web-tab preview origin")
+		require.Contains(t, body, "af preview origin")
 		require.NotContains(t, body, "8443", "the preview origin must never advertise the control-plane address")
 		require.NotContains(t, body, "agent-server")
 	}
 
-	// Sanity: a MINTED label reaches past the gate and serves its tab, so the refusals
+	// Sanity: a MINTED label reaches past the gate to its editor, so the refusals
 	// above are the credential working, not a dead listener.
 	minted := previewHostOf(t, m, previewAddr, sid, tid)
-	require.Equal(t, http.StatusOK, previewHostStatus(t, client, previewAddr, minted, "/"),
-		"a minted label authenticates and serves its own tab")
+	require.True(t, pastPreviewGate(readAllString(t, previewHostGet(t, client, previewAddr, minted, "/"))),
+		"a minted label authenticates and reaches its own editor")
 }
 
 // TestPreviewCredentialSeparation_BothDirections is the security core: the daemon
@@ -166,8 +171,8 @@ func TestPreviewCredentialSeparation_BothDirections(t *testing.T) {
 
 	// Sanity: each credential DOES authorize its own surface, so the refusals below
 	// are separation, not a broken listener.
-	require.Equal(t, http.StatusOK, previewHostStatus(t, client, previewAddr, tabHost, "/asset.js"),
-		"the tab's own origin authenticates the preview listener and serves its dev server")
+	require.True(t, pastPreviewGate(readAllString(t, previewHostGet(t, client, previewAddr, tabHost, "/asset.js"))),
+		"the editor's own origin authenticates the preview listener")
 	require.Equal(t, http.StatusOK,
 		previewGet(t, client, "http://"+controlAddr+"/v1/health", daemonToken),
 		"the daemon token authenticates the control plane")
@@ -272,8 +277,8 @@ func TestPreviewAuthEndpoint_RequiresAuthThenReturnsOrigin(t *testing.T) {
 		"a per-tab origin must sit under %s so the browser resolves it to loopback with no DNS", previewHostSuffix)
 	label, ok := previewHostLabel(origin.Host)
 	require.True(t, ok, "the vended host must carry a well-formed af label")
-	require.Equal(t, previewTabHostLabel(m.previewSecret, sid, tid), label,
-		"the vended origin must be THIS tab's derivation")
+	require.Equal(t, editorOriginLabel(m.editorOriginSecret, sid), label,
+		"the vended origin must be THIS session's editor derivation")
 
 	// A pair that names no live tab mints NOTHING, even for a fully authorized
 	// caller. The control listener is tokenless for every peer by default, so a
@@ -294,7 +299,7 @@ func TestPreviewAuthEndpoint_RequiresAuthThenReturnsOrigin(t *testing.T) {
 	require.NoError(t, json.NewDecoder(bogusResp.Body).Decode(&bogusEnv))
 	require.Empty(t, bogusEnv.Data.Origin,
 		"a (session, tab) pair that names no live iframe tab must mint no origin")
-	_, registered := m.previewOrigins.lookup(previewTabHostLabel(m.previewSecret, "no-such-session", "no-such-tab"))
+	_, registered := m.previewOrigins.lookup(editorOriginLabel(m.editorOriginSecret, "no-such-session"))
 	require.False(t, registered, "and it must leave nothing behind in the registry")
 
 	// A missing selector is a 400, never an address that resolves to more than one tab.
@@ -311,19 +316,20 @@ func TestPreviewAuthEndpoint_RequiresAuthThenReturnsOrigin(t *testing.T) {
 // does not hand the client an address that will never answer. The client reads an
 // empty origin as "keep using the same-origin sandboxed mirror".
 func TestPreviewAuthEndpoint_WithholdsOriginUnlessBound(t *testing.T) {
-	// Both cases seed a REAL web tab, so the empty answer can only be about the
+	// Both cases seed a REAL VS Code tab, so the empty answer can only be about the
 	// LISTENER. With a synthetic pair the assertion would hold even if the
 	// bound-check were deleted — a test that cannot fail.
 	upstream := echoUpstream(t, "withhold")
 
 	// Disabled: no preview listener at all.
 	t.Run("disabled", func(t *testing.T) {
-		m, sid, tabIDs := newPreviewDaemonWithTabs(t, func(cfg *config.Config) {
+		m, sid, _ := newPreviewDaemonWithTabs(t, func(cfg *config.Config) {
 			cfg.PreviewListenAddr = ""
 		}, upstream.URL)
+		tid := addVSCodeTab(t, m, sid)
 		require.False(t, m.lifecycle.snapshot().listeners.PreviewConfigured)
-		requireIframeTab(t, m, sid, tabIDs[0], "the tab is live — only the listener is missing")
-		require.Empty(t, fetchPreviewAuthOrigin(t, m, sid, tabIDs[0]),
+		requireIframeTab(t, m, sid, tid, "the tab is live — only the listener is missing")
+		require.Empty(t, fetchPreviewAuthOrigin(t, m, sid, tid),
 			"a disabled preview listener must vend no origin")
 	})
 
@@ -333,34 +339,47 @@ func TestPreviewAuthEndpoint_WithholdsOriginUnlessBound(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = blocker.Close() }()
 
-		m, sid, tabIDs := newPreviewDaemonWithTabs(t, func(cfg *config.Config) {
+		m, sid, _ := newPreviewDaemonWithTabs(t, func(cfg *config.Config) {
 			cfg.PreviewListenAddr = blocker.Addr().String() // guaranteed EADDRINUSE
 		}, upstream.URL)
+		tid := addVSCodeTab(t, m, sid)
 
 		listeners := m.lifecycle.snapshot().listeners
 		require.True(t, listeners.PreviewConfigured, "the address was configured")
 		require.False(t, listeners.PreviewBound, "the bind failed")
-		requireIframeTab(t, m, sid, tabIDs[0], "the tab is live — only the bind failed")
-		require.Empty(t, fetchPreviewAuthOrigin(t, m, sid, tabIDs[0]),
+		requireIframeTab(t, m, sid, tid, "the tab is live — only the bind failed")
+		require.Empty(t, fetchPreviewAuthOrigin(t, m, sid, tid),
 			"a configured-but-unbound preview listener must not vend an origin for a dead port")
 	})
 }
 
-// requireIframeTab asserts the (session, tab) pair really is a live iframe tab, so a
-// test that expects an EMPTY origin proves the reason it means to prove rather than
-// passing because the tab was never there.
-// requireIframeTabOK asserts whether (sid, tid) resolves as a live iframe tab, so a
-// test that expects a NEGATIVE proves the reason it means to prove.
+// requireIframeTabOK asserts whether (sid, tid) resolves as a live VS Code tab, so
+// a test that expects a NEGATIVE proves the reason it means to prove.
 func requireIframeTabOK(t *testing.T, m *Manager, sid, tid string, want bool, msgAndArgs ...any) {
 	t.Helper()
-	_, ok := m.iframeTabKind(sid, tid)
-	require.Equal(t, want, ok, msgAndArgs...)
+	require.Equal(t, want, m.isLiveVSCodeTab(sid, tid), msgAndArgs...)
 }
 
+// requireIframeTab asserts the (session, tab) pair really is a live VS Code tab, so
+// a test that expects an EMPTY origin proves the reason it means to prove rather
+// than passing because the tab was never there.
 func requireIframeTab(t *testing.T, m *Manager, sid, tid, msg string) {
 	t.Helper()
-	_, ok := m.iframeTabKind(sid, tid)
-	require.True(t, ok, msg)
+	require.True(t, m.isLiveVSCodeTab(sid, tid), msg)
+}
+
+// TestPreviewAuthEndpoint_AWebTabGetsNoOrigin pins #8960: a web tab is never given
+// a preview origin, on a bound listener beside an editor that is. It uses its pool
+// port, else the mirror.
+func TestPreviewAuthEndpoint_AWebTabGetsNoOrigin(t *testing.T) {
+	upstream := echoUpstream(t, "web")
+	m, sid, tabIDs := newPreviewDaemonWithTabs(t, nil, upstream.URL)
+	require.True(t, m.lifecycle.snapshot().listeners.PreviewBound)
+	editorTab := addVSCodeTab(t, m, sid)
+	require.NotEmpty(t, fetchPreviewAuthOrigin(t, m, sid, editorTab), "the editor beside it still gets one")
+	require.False(t, m.isLiveVSCodeTab(sid, tabIDs[0]))
+	require.Empty(t, fetchPreviewAuthOrigin(t, m, sid, tabIDs[0]), "a web tab must get no preview origin")
+	require.Empty(t, previewOriginFor(m, sid, tabIDs[0]))
 }
 
 // fetchPreviewAuthOrigin calls GET /v1/preview-auth?session=&tab= on m's control
@@ -379,37 +398,4 @@ func fetchPreviewAuthOrigin(t *testing.T, m *Manager, sid, tid string) string {
 	}
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&env))
 	return env.Data.Origin
-}
-
-// TestPreviewSecret_EphemeralAndNeverOnDisk pins the two properties of the per-tab
-// HMAC secret: it differs between daemon lifetimes (rotates on restart) and it is
-// never written to the AF home. The secret is the root from which every tab's origin
-// derives, so it matters more than any single origin that it never lands on disk.
-func TestPreviewSecret_EphemeralAndNeverOnDisk(t *testing.T) {
-	home := testguard.SocketTempDir(t)
-	t.Setenv("AGENT_FACTORY_HOME", home)
-	cfg := config.DefaultConfig()
-
-	m1, err := NewManager(cfg)
-	require.NoError(t, err)
-	m2, err := NewManager(cfg)
-	require.NoError(t, err)
-
-	require.NotEmpty(t, m1.previewSecret)
-	require.NotEqual(t, m1.previewSecret, m2.previewSecret,
-		"the preview secret must be freshly minted per daemon, not persisted and reused")
-
-	// The secret value must appear in no file under the AF home.
-	require.NoError(t, filepath.WalkDir(home, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		data, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return nil // unreadable/special file — not where a secret would be
-		}
-		require.NotContains(t, string(data), m1.previewSecret,
-			"the preview secret must never be written to disk (found in %s)", path)
-		return nil
-	}))
 }

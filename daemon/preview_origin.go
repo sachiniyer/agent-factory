@@ -1,8 +1,6 @@
 package daemon
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/base32"
 	"errors"
 	"fmt"
@@ -19,66 +17,35 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// The PER-TAB preview ORIGIN (#1856 step 3b). Each web tab is served from its own
-// hostname on the preview listener —
+// The preview ORIGIN (#1856 step 3b, #2743). Since #8960 it serves VS Code tabs
+// only: each session's editor is served from its own hostname on the preview
+// listener —
 //
 //	http://af<32 base32 chars>.localhost:<preview_port>/
 //
-// — where the tab's dev server owns the origin ROOT. Two properties follow, and
-// both are the point of the whole issue:
+// — where the editor owns the origin ROOT, so its origin-scoped browser state
+// (IndexedDB, terminal history) is its own and no other session's. A web tab no
+// longer comes here: it gets a port of network.tab_origin_ports, else the
+// /v1/webtab/ mirror. An address a web tab was given here before #8960 is a label
+// nothing registers any more, so it renders writePreviewExpiredPage.
 //
-//  1. ABSOLUTE-PATH ASSETS RESOLVE. On the app origin a preview is mirrored under
-//     /v1/webtab/<sid>/<tid>/, so an app that emits /assets/app.js escapes the
-//     prefix and 404s (#1811 made that failure honest; it did not fix it). Here the
-//     browser resolves /assets/app.js against the tab's OWN origin root, which is
-//     exactly the upstream path — correct by construction, no Referer heuristic
-//     (impossible under an opaque-origin frame, see the #1856 measurements) and no
-//     ambiguity with two previews open.
-//  2. CROSS-TAB READS ARE ISOLATED. Tab A and tab B are DIFFERENT origins, so A's
-//     dev-server JS fetching B's URL is a cross-origin read, and the preview
-//     listener emits no Access-Control-Allow-Origin (denyCORS, forced independent
-//     of cors_allowed_origins), so the browser refuses to expose the response.
-//     Isolation is a property of the ORIGIN, not of the credential: cookies are
-//     scoped by (host, path) and NOT by port (RFC 6265 §8.5), so on the single
-//     shared origin step 2/3a left, a sibling-path fetch still had B's cookie
-//     ambiently attached and could read the answer. Only a distinct origin closes it.
+// The preview listener emits no Access-Control-Allow-Origin (denyCORS, forced
+// independent of cors_allowed_origins), so no other origin can read an editor's
+// responses.
 //
-// THE HOSTNAME IS THE CREDENTIAL. The label is previewTabHostLabel — an unguessable
-// HMAC over (sid, tid) under the in-memory Manager.previewSecret — and the gate
-// authenticates it (previewOriginAuth), so a request whose Host names no minted tab
-// is 401, and one tab's origin never addresses another's.
+// THE HOSTNAME IS THE CREDENTIAL. The label is editorOriginLabel — an unguessable
+// HMAC over the session id under the persisted Manager.editorOriginSecret — and the
+// gate authenticates it (previewOriginAuth), so a request whose Host names no
+// minted origin is 401, and one session's origin never addresses another's.
 //
-// Moving the per-tab credential from step 3a's cookie/query transport INTO the host
-// is not a downgrade, it is what makes the credential survive the origin split. The
-// per-tab origin is CROSS-SITE with the SPA: "localhost" is an effective TLD, so
-// http://localhost:8443 and http://af….localhost:8444 are different sites, which
-// means the frame is a third-party context. There, 3a's SameSite=Strict cookie is
-// never sent at all, SameSite=None needs Secure over a plain-HTTP listener, and a
-// browser with third-party cookies blocked withholds it regardless. A credential
-// that the browser may silently decline to send is not a credential — every
-// sub-resource would 401 and the preview would render blank. The Host header is sent
-// on every request by construction, so the capability rides the one channel the
-// origin split cannot take away. Everything else from 3a survives unchanged: the
-// ephemeral secret, the per-tab HMAC derivation, the request-aware gate, and
-// /v1/preview-auth as the only way to obtain a tab's address.
+// The credential rides the Host header rather than a cookie because the origin is
+// CROSS-SITE with the SPA ("localhost" is an effective TLD), and a browser may
+// decline to send a cookie in a third-party frame; the Host header is sent on every
+// request.
 //
-// What the label leaks, honestly: an app that fetches an EXTERNAL URL sends its own
-// origin in Referer/Origin, so a third party can learn the label. That is materially
-// inert — the name resolves to the RECIPIENT's own loopback, never the operator's
-// box, and a browser page that did reach the port still cannot read the response
-// (no ACAO). A local process could, but a local process can already reach the
-// control plane, which is tokenless on loopback by default. The dev server itself
-// never sees the label: the proxy rewrites EVERY header that carries the
-// browser-facing origin — Host, X-Forwarded-Host, Origin and Referer — to the
-// target's own address (rewriteOriginHeader). That set is the invariant: any future
-// header quoting the request's origin has to join it, or the credential ends up in
-// an ordinary dev-server request log.
-//
-// REMOTE VIEWERS ARE UNCHANGED. A browser off this machine resolves *.localhost to
-// ITS OWN loopback, so per-tab origins are localhost-only by nature. The web client
-// therefore uses them only when the SPA itself is loaded from a loopback address and
-// falls back to the same-origin, opaque-sandboxed /v1/webtab/ mirror otherwise —
-// which is exactly today's behavior, unchanged, for every remote deployment.
+// A browser off this machine resolves *.localhost to ITS OWN loopback, so these
+// origins are localhost-only by nature. The web client asks for one only when the
+// SPA itself is loaded from a loopback address, and probes it before use.
 
 // previewHostSuffix is the parent domain every per-tab preview origin sits under.
 // RFC 6761 reserves it: Chromium and Firefox resolve any *.localhost name to
@@ -121,18 +88,12 @@ var previewLabelEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 // mounts its pane.
 const previewOriginRegistryMax = 1024
 
-// previewTabRef is the tab a per-tab origin addresses. Stored rather than derived
-// because the label is a one-way HMAC: the daemon can compute a tab's label, never
-// read a label back into a tab.
+// previewTabRef is the editor tab an origin addresses. Stored rather than derived
+// because the label is a one-way HMAC: the daemon can compute a session's label,
+// never read a label back into a session.
 type previewTabRef struct {
 	sessionID string
 	tabID     string
-	// kind records which derivation minted this label, because the gate has to
-	// re-derive it the SAME way to authenticate it. A web tab's label is per-tab
-	// under the ephemeral secret; an editor's is per-session under the persisted
-	// one. Deriving the wrong one yields a value that can never match the presented
-	// host, which fails closed — the editor simply never loads (#2743 review).
-	kind session.TabKind
 }
 
 // previewOriginRegistry maps a minted host label back to its tab. It is the ONLY
@@ -158,13 +119,13 @@ func newPreviewOriginRegistry() *previewOriginRegistry {
 
 // register makes label addressable for (sessionID, tabID), evicting the oldest
 // entries once the cap is exceeded.
-func (p *previewOriginRegistry) register(label, sessionID, tabID string, kind session.TabKind) {
+func (p *previewOriginRegistry) register(label, sessionID, tabID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, exists := p.byLabel[label]; !exists {
 		p.order = append(p.order, label)
 	}
-	p.byLabel[label] = previewTabRef{sessionID: sessionID, tabID: tabID, kind: kind}
+	p.byLabel[label] = previewTabRef{sessionID: sessionID, tabID: tabID}
 	for len(p.order) > previewOriginRegistryMax {
 		oldest := p.order[0]
 		p.order = p.order[1:]
@@ -180,25 +141,6 @@ func (p *previewOriginRegistry) lookup(label string) (previewTabRef, bool) {
 	defer p.mu.Unlock()
 	ref, ok := p.byLabel[label]
 	return ref, ok
-}
-
-// previewTabHostLabel derives the DNS label of one tab's preview origin: the
-// base32 of the first previewLabelBytes of HMAC-SHA256("host\x00<sid>\x00<tid>")
-// under secret, lowercased and prefixed.
-//
-// The "host" domain separator keeps this derivation distinct from any other use of
-// the same secret, so a future credential derived from previewSecret can never
-// collide with a host label. The NUL separators make the (sid, tid) pair
-// unambiguous — ids cannot contain a NUL byte — so no concatenation collision can
-// let one tab's origin address another's.
-func previewTabHostLabel(secret, sessionID, tabID string) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte("host"))
-	mac.Write([]byte{0})
-	mac.Write([]byte(sessionID))
-	mac.Write([]byte{0})
-	mac.Write([]byte(tabID))
-	return previewLabelPrefix + strings.ToLower(previewLabelEncoding.EncodeToString(mac.Sum(nil)[:previewLabelBytes]))
 }
 
 // previewHostLabel extracts the af label from a request's Host header, or ok=false
@@ -238,7 +180,7 @@ func previewHostIsProbe(host string) bool {
 	return name == previewProbeLabel+previewHostSuffix
 }
 
-// isPreviewLabel reports whether s has the exact shape previewTabHostLabel mints.
+// isPreviewLabel reports whether s has the exact shape editorOriginLabel mints.
 // Checked structurally rather than by regexp so the constants above are the single
 // source of truth for the label's length and alphabet.
 func isPreviewLabel(s string) bool {
@@ -255,12 +197,10 @@ func isPreviewLabel(s string) bool {
 	return true
 }
 
-// iframeTabKind reports the kind of the IFRAME tab with stable id tabID in the live
-// session sessionID, and whether it is one at all. It is the registration guard on
-// /v1/preview-auth AND what selects the origin derivation (a web tab's is per-tab and
-// ephemeral, an editor's is per-session and stable, #2743). It is deliberately NOT
-// WebTabTarget: resolving a vscode target SPAWNS an editor, which minting an address
-// must never do.
+// isLiveVSCodeTab reports whether tabID is a VS Code tab in the live session
+// sessionID. It is the registration guard on /v1/preview-auth: since #8960 only an
+// editor gets a preview origin. It is deliberately NOT WebTabTarget: resolving a
+// vscode target SPAWNS an editor, which minting an address must never do.
 //
 // Resolved under ONE lock (TabTargetByID), the same discipline the proxy uses: an
 // id→ordinal then ordinal→tab pair takes the instance lock twice, and a tab closing
@@ -271,9 +211,9 @@ func isPreviewLabel(s string) bool {
 // resolveStreamSession's refresh would otherwise load a session off disk here — and
 // it fails the safe way: no origin is minted, so the client keeps the same-origin
 // mirror until the daemon has restored.
-func (m *Manager) iframeTabKind(sessionID, tabID string) (session.TabKind, bool) {
+func (m *Manager) isLiveVSCodeTab(sessionID, tabID string) bool {
 	if !m.Ready() {
-		return 0, false
+		return false
 	}
 	// The ALREADY-RESTORED map, never resolveStreamSession. That resolver's miss path
 	// runs findSessionByStableID + refreshLocked, i.e. it reads session state off disk
@@ -289,16 +229,10 @@ func (m *Manager) iframeTabKind(sessionID, tabID string) (session.TabKind, bool)
 	// tab it is currently rendering.
 	instance := m.trackedStreamSession(sessionID)
 	if instance == nil {
-		return 0, false
+		return false
 	}
 	kind, _, ok := instance.TabTargetByID(tabID)
-	if !ok {
-		return 0, false
-	}
-	if kind != session.TabKindWeb && kind != session.TabKindVSCode {
-		return 0, false
-	}
-	return kind, true
+	return ok && kind == session.TabKindVSCode
 }
 
 // recoverEditorOrigin resolves an editor label the registry does not hold, by
@@ -315,10 +249,6 @@ func (m *Manager) iframeTabKind(sessionID, tabID string) (session.TabKind, bool)
 // registered on success, so the cost is paid once per label per boot. It reads the
 // already-restored map and nothing else — no disk, no refresh — for the same reason
 // the mint guard does (#1878): the auth path must never do the restore's job.
-//
-// Only EDITOR labels are recoverable, and only they need to be: a web tab's label is
-// derived from the ephemeral secret, so after a restart it is not merely unregistered
-// but genuinely invalid, and the client re-fetches one.
 func (m *Manager) recoverEditorOrigin(label string) (previewTabRef, bool) {
 	if m.editorOriginSecret == "" || !m.Ready() {
 		return previewTabRef{}, false
@@ -333,8 +263,8 @@ func (m *Manager) recoverEditorOrigin(label string) (previewTabRef, bool) {
 	if !ok {
 		return previewTabRef{}, false
 	}
-	ref := previewTabRef{sessionID: sessionID, tabID: tabID, kind: session.TabKindVSCode}
-	m.previewOrigins.register(label, sessionID, tabID, session.TabKindVSCode)
+	ref := previewTabRef{sessionID: sessionID, tabID: tabID}
+	m.previewOrigins.register(label, sessionID, tabID)
 	return ref, true
 }
 
@@ -410,7 +340,7 @@ func (m *Manager) liveVSCodeTab(sessionID string) (string, bool) {
 	if !m.Ready() {
 		return "", false
 	}
-	// The restored map, for the same reason iframeTabKind uses it: this runs on EVERY
+	// The restored map, for the same reason isLiveVSCodeTab uses it: this runs on EVERY
 	// editor sub-resource request, and resolveStreamSession's miss path reads session
 	// state off disk. A miss here means the session is gone, which is an answer, not a
 	// reason to go looking on disk (#2948).
@@ -448,7 +378,7 @@ func previewPortIsEphemeral(activeAddr string) bool {
 }
 
 // editorOriginPortIsSafe reports whether the ACTIVE preview listener may carry an
-// EDITOR origin. Two conditions, and a web tab is held to neither.
+// EDITOR origin. Two conditions.
 //
 //  1. Not ephemeral. An origin is scheme+host+PORT, so a port the kernel re-picks
 //     every bind cannot carry the stable origin an editor's browser state depends on.
@@ -457,11 +387,9 @@ func previewPortIsEphemeral(activeAddr string) bool {
 //     and *.localhost resolution is irrelevant to an attacker: a remote client can
 //     simply send `Host: <label>.localhost` to an exposed ip:port. What sits behind an
 //     editor origin is a code-server the daemon spawned with auth disabled — a
-//     terminal, i.e. arbitrary code execution as the user — and unlike a web tab's
-//     label, an editor's is derived from a PERSISTED secret, so it never rotates and
-//     one leak (editor content, a log, a screenshot, browser history) is permanent.
-//     A dev server behind a web-tab origin is a far smaller prize with a credential
-//     that dies at the next restart.
+//     terminal, i.e. arbitrary code execution as the user — and an editor's label is
+//     derived from a PERSISTED secret, so it never rotates and one leak (editor
+//     content, a log, a screenshot, browser history) is permanent.
 //
 // Withholding costs nothing real: per-tab origins are same-machine only by nature, so
 // a network-bound preview listener was never going to serve a remote viewer an editor
@@ -482,11 +410,12 @@ func (m *Manager) activePreviewConfigAddr() string {
 	return m.webListeners.previewConfigAddress()
 }
 
-// previewOriginFor returns the browser-facing origin of one tab's preview —
+// previewOriginFor returns the browser-facing origin of one session's editor —
 // "http://<label>.localhost:<port>" — and registers the label so the preview
 // listener will resolve it. It returns "" when there is no origin to give: the
 // preview listener is not BOUND (disabled, or its bind failed), or (sessionID,
-// tabID) names no live iframe tab.
+// tabID) names no live VS Code tab. A web tab gets "" (#8960): it uses its pool
+// port or the mirror.
 //
 // The tab check is what keeps this GET from being a WRITE anyone can drive. The
 // control listener is tokenless for every peer by default (require_token=false), so
@@ -512,8 +441,7 @@ func previewOriginFor(m *Manager, sessionID, tabID string) string {
 	if err != nil || port == "" {
 		return ""
 	}
-	kind, ok := m.iframeTabKind(sessionID, tabID)
-	if !ok {
+	if !m.isLiveVSCodeTab(sessionID, tabID) {
 		return ""
 	}
 	// An editor origin promises STABILITY, and browser storage is partitioned by
@@ -523,26 +451,20 @@ func previewOriginFor(m *Manager, sessionID, tabID string) string {
 	// IndexedDB) on every daemon restart: exactly the data loss the persisted secret
 	// exists to prevent, reintroduced one layer down. Withhold instead, so the client
 	// keeps the same-origin mirror rather than being promised durability af cannot
-	// deliver. Web tabs are unaffected — their origins are ephemeral by design.
-	if kind == session.TabKindVSCode && !editorOriginPortIsSafe(m.activePreviewConfigAddr()) {
+	// deliver.
+	if !editorOriginPortIsSafe(m.activePreviewConfigAddr()) {
 		return ""
 	}
-	// The derivation forks on the tab kind, and the fork is the whole of #2743.
-	//
-	// A WEB tab gets a per-TAB label under the ephemeral secret: two previews of the
-	// same session are separate untrusted apps and must not read each other, and a
-	// preview holds nothing worth surviving a restart.
-	//
-	// A VSCODE tab gets a per-SESSION label under the PERSISTED secret. Per-session
+	// A VSCODE tab gets a per-SESSION label under the PERSISTED secret (#2743). Per-session
 	// because there is one code-server per session, so a per-tab origin would put one
 	// editor behind two IndexedDBs; persisted because the editor's workbench state —
 	// including the terminal history this fixes — is origin-scoped, and a rotating
 	// origin would blank it on every daemon restart.
-	label := m.expectedOriginLabel(previewTabRef{sessionID: sessionID, tabID: tabID, kind: kind})
+	label := m.expectedOriginLabel(previewTabRef{sessionID: sessionID, tabID: tabID})
 	if label == "" {
 		return "" // no persisted secret ⇒ no stable editor origin to promise
 	}
-	m.previewOrigins.register(label, sessionID, tabID, kind)
+	m.previewOrigins.register(label, sessionID, tabID)
 	return "http://" + label + previewHostSuffix + ":" + port
 }
 
@@ -578,12 +500,9 @@ func previewOriginAuth(m *Manager) *tcpListenerAuth {
 			// auth-disabled editor on the newly exposed port. The gate is the one place
 			// every request must pass, so the check belongs here where it cannot be
 			// outrun by a config change (#2743 review).
-			if ref.kind == session.TabKindVSCode && !editorOriginPortIsSafe(m.activePreviewConfigAddr()) {
+			if !editorOriginPortIsSafe(m.activePreviewConfigAddr()) {
 				return "", nil
 			}
-			// Re-derive by the SAME rule that minted it. A single derivation here would
-			// fail closed for the other kind — and fail closed invisibly, since the
-			// symptom is the framed "address expired" notice rather than an error.
 			return m.expectedOriginLabel(ref), nil
 		},
 		presented: func(r *http.Request) string {
@@ -593,20 +512,15 @@ func previewOriginAuth(m *Manager) *tcpListenerAuth {
 	}
 }
 
-// expectedOriginLabel re-derives the host label a registered tab's origin must
+// expectedOriginLabel re-derives the host label a registered editor's origin must
 // present. It is the authenticating half of previewOriginFor and MUST stay in step
-// with it: the two derivations are keyed on different things (a web tab on
-// (sid, tid) under the ephemeral secret, an editor on the session alone under the
-// persisted one), so a mismatch is not an error anyone sees — it is a gate that
-// silently refuses a correctly-minted origin.
+// with it, so a mismatch is not an error anyone sees — it is a gate that silently
+// refuses a correctly-minted origin.
 func (m *Manager) expectedOriginLabel(ref previewTabRef) string {
-	if ref.kind == session.TabKindVSCode {
-		if m.editorOriginSecret == "" {
-			return ""
-		}
-		return editorOriginLabel(m.editorOriginSecret, ref.sessionID)
+	if m.editorOriginSecret == "" {
+		return ""
 	}
-	return previewTabHostLabel(m.previewSecret, ref.sessionID, ref.tabID)
+	return editorOriginLabel(m.editorOriginSecret, ref.sessionID)
 }
 
 // newPreviewMux is the handler mounted on the preview listener. There is exactly
@@ -648,7 +562,7 @@ func (cs *controlServer) previewOriginHandler(w http.ResponseWriter, r *http.Req
 	if !ok {
 		// Unreachable through the gate (it denies a host with no af label), so this is
 		// fail-closed defense rather than a live path.
-		writeHTTPError(w, r, http.StatusNotFound, errors.New("not a web-tab preview origin"))
+		writeHTTPError(w, r, http.StatusNotFound, errors.New("not a preview origin"))
 		return
 	}
 	ref, ok := cs.manager.previewOrigins.lookup(label)
@@ -677,19 +591,15 @@ func (cs *controlServer) previewOriginHandler(w http.ResponseWriter, r *http.Req
 		writeHTTPError(w, r, http.StatusBadRequest, errors.New("invalid web tab path"))
 		return
 	}
-	tabID := ref.tabID
-	if ref.kind == session.TabKindVSCode {
-		// Every vscode tab of a session shares ONE label, so the registry entry holds
-		// whichever tab registered last. If that tab is closed while another editor
-		// pane stays open, the shared origin would resolve through a dead tab id and
-		// fail until the survivor remounted. The editor is a SESSION-level resource,
-		// so resolve it that way: any live vscode tab of this session addresses it.
-		live, ok := cs.manager.liveVSCodeTab(ref.sessionID)
-		if !ok {
-			writePreviewExpiredPage(w)
-			return
-		}
-		tabID = live
+	// Every vscode tab of a session shares ONE label, so the registry entry holds
+	// whichever tab registered last. If that tab is closed while another editor
+	// pane stays open, the shared origin would resolve through a dead tab id and
+	// fail until the survivor remounted. The editor is a SESSION-level resource,
+	// so resolve it that way: any live vscode tab of this session addresses it.
+	tabID, ok := cs.manager.liveVSCodeTab(ref.sessionID)
+	if !ok {
+		writePreviewExpiredPage(w)
+		return
 	}
 	cs.serveWebTabRoute(w, r, webTabRoute{
 		sessionID: ref.sessionID,
@@ -732,17 +642,17 @@ func stripAfCredentialQuery(w http.ResponseWriter, r *http.Request) bool {
 // returns is what the user sees where their app should be.
 //
 // One renderer, two callers (the gate's denial and the handler's floor), because
-// they describe the same state: a well-formed host label that names no live tab.
-// The everyday cause is a daemon restart, which rotates the in-memory secret and
-// empties the registry, so every iframe left open keeps addressing a dead name.
+// they describe the same state: a well-formed host label that names no live
+// editor. Two everyday causes: a web tab's address from before #8960, still open
+// or bookmarked, which nothing registers any more; and an editor whose session is
+// gone or has no VS Code tab left.
 //
-// Deliberately NON-retrying, unlike the warm-up notice: this address can never
-// become valid again under the new secret, so a self-refreshing page would spin
-// forever. Reloading the web UI mints a fresh origin, which is the real recovery.
+// Deliberately NON-retrying, unlike the warm-up notice: this address will not
+// become valid again, so a self-refreshing page would spin forever. Opening the tab
+// from af again gives it its current address, which is the real recovery.
 func writePreviewExpiredPage(w http.ResponseWriter) {
 	writeTabNoticePage(w, "Preview address expired",
-		"This preview address is no longer valid — the daemon restarted since it was opened. "+
-			"Reload the af web UI to get a fresh one.", false)
+		"This address no longer opens a tab. Open the tab from af again.", false)
 }
 
 // previewProbeLabel is a RESERVED host label the preview listener answers with a
@@ -818,11 +728,11 @@ func previewShellHandler(api http.Handler) http.Handler {
 }
 
 // previewOriginBanner is the one-line operator notice logged when the preview
-// listener binds, naming what it now serves. Its shape is the honest summary of the
-// design: previews only, one hostname per tab, and localhost-only by nature.
+// listener binds, naming what it now serves: VS Code tabs only, one hostname per
+// session, and localhost-only by nature.
 func previewOriginBanner(addr string) string {
-	return fmt.Sprintf("web-tab preview listener bound on %s (serves web-tab previews only, "+
-		"each tab on its own http://<id>%s origin so absolute-path assets resolve; "+
-		"per-tab origins are same-machine only — a remote viewer keeps the sandboxed same-origin preview)",
+	return fmt.Sprintf("preview listener bound on %s (serves VS Code tabs only, "+
+		"each session's editor on its own http://<id>%s origin; "+
+		"these origins are same-machine only — a remote viewer keeps the shared address)",
 		addr, previewHostSuffix)
 }

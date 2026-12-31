@@ -93,32 +93,16 @@ type Manager struct {
 	// the reason the picker and the refused mint report.
 	sandboxEndpointDeath atomic.Pointer[string]
 
-	// previewSecret is the HMAC key from which the web-tab PREVIEW listener derives
-	// a PER-TAB credential (#1856 step 3): the origin label for (sessionID, tabID) is
-	// previewTabHostLabel(previewSecret, sid, tid). It is minted once, in memory, at
-	// daemon start (crypto/rand, 256 bits) and never written to disk — so it rotates
-	// on every restart and leaves no persistent secret. It is DELIBERATELY distinct
-	// from the daemon bearer token: the preview origin serves untrusted,
-	// repo/agent-controlled content, so a credential that leaked from there must
-	// authorize preview serving of ITS OWN TAB only, never another tab and never the
-	// control API (DeliverPrompt et al.). The preview listener's gate re-derives the
-	// expected label from the tab a request's Host names and compares; an
-	// authenticated control-plane client obtains a tab's origin via
-	// GET /v1/preview-auth?session=&tab=. The secret itself is NEVER vended or logged
-	// — only the per-tab derivations are. Immutable after construction, read lock-free.
-	previewSecret string
-
-	// previewOrigins maps a minted per-tab preview host label back to its tab. The
-	// label is a one-way HMAC, so this is the only direction that exists: the daemon
-	// can compute a tab's label, never read a label back into a tab. Populated by
+	// previewOrigins maps a minted editor host label back to its tab. The label is a
+	// one-way HMAC, so this is the only direction that exists: the daemon can compute
+	// a session's label, never read a label back into a session. Populated by
 	// /v1/preview-auth and read by the preview listener's gate and proxy. Its own
 	// mutex, deliberately: the gate must resolve a request without ever touching a
 	// session lock (#1878's "the proxy must not do the restore's job").
 	previewOrigins *previewOriginRegistry
 
 	// editorOriginSecret is the PERSISTED HMAC key behind a session's VS Code origin
-	// (#2743). Deliberately separate from previewSecret and with the opposite
-	// lifetime: an editor's workbench state (layout, opened editors, terminal
+	// (#2743). Persisted because an editor's workbench state (layout, opened editors, terminal
 	// history) lives in origin-scoped browser IndexedDB, so its origin must be the
 	// same name after a daemon restart or that state is silently destroyed. Empty
 	// when it could not be loaded, which withholds editor origins rather than

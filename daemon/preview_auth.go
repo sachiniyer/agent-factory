@@ -6,29 +6,15 @@ import (
 	"net/http"
 )
 
-// The web-tab PREVIEW origin's credential (#1856 steps 2-3).
+// The PREVIEW origin's credential (#1856 steps 2-3; VS Code tabs only since #8960).
 //
 // The preview listener (preview_listen_addr) is a SEPARATE origin from the SPA, and
-// it authenticates a PER-TAB credential rather than the daemon bearer: the daemon
-// holds an in-memory HMAC secret (Manager.previewSecret) and a tab's credential is
-// previewTabHostLabel(secret, sessionID, tabID) — the unguessable DNS label of that
-// tab's own preview origin. The listener's gate re-derives the expected label from
-// the tab the request's Host names and compares (previewOriginAuth), so a request
-// whose Host names no minted tab is 401 and one tab's origin can never address
-// another's. See preview_origin.go for the origin model itself.
-//
-// WHERE THE CREDENTIAL LIVES, and why it moved. Step 3a shipped the same per-tab
-// HMAC on a cookie/query transport scoped to /v1/webtab/<sid>/<tid>/, which was
-// correct while the preview mux served nothing. It cannot survive the per-tab
-// origin: "localhost" is an effective TLD, so http://localhost:8443 (the SPA) and
-// http://af….localhost:8444 (a tab) are different SITES, which makes every preview
-// frame a third-party context. There, 3a's SameSite=Strict cookie is never sent,
-// SameSite=None demands Secure on a plain-HTTP listener, and a browser with
-// third-party cookies blocked withholds it anyway — every sub-resource would 401 and
-// the preview would render blank. The Host header is the one channel the origin
-// split cannot take away, so the capability rides it. Everything else from 3a is
-// unchanged: the ephemeral secret, the per-tab derivation, the request-aware gate,
-// and this endpoint as the ONLY way to learn a tab's address.
+// it authenticates a per-session credential rather than the daemon bearer: a
+// session's credential is editorOriginLabel(secret, sessionID) — the unguessable DNS
+// label of that session's editor origin. The listener's gate re-derives the expected
+// label from the session the request's Host names and compares (previewOriginAuth),
+// so a request whose Host names no minted origin is 401. See preview_origin.go for
+// the origin model itself.
 //
 // The retired query/cookie NAMES are still stripped in both directions
 // (forwardAppCookies, and the upstream query strip in webtab_serve.go). Nothing
@@ -47,15 +33,14 @@ const previewTokenCookie = "af_preview_token"     //nolint:gosec // cookie name,
 const previewTokenQueryParam = "af_preview_token" //nolint:gosec // query-param name, not a credential
 
 // previewAuthResponse is the body of GET /v1/preview-auth?session=&tab=: the
-// browser-facing ORIGIN of that tab's preview, e.g.
+// browser-facing ORIGIN of that VS Code tab's editor, e.g.
 // "http://af<label>.localhost:8444". The origin IS the credential — its host label
 // is an unguessable HMAC the preview listener's gate verifies — so there is no
 // separate token field to hand out.
 //
-// An empty Origin means per-tab preview origins are unavailable: preview_listen_addr
-// is unset, or its bind failed. The client treats that as "keep using the
-// same-origin sandboxed mirror", which is the pre-#1856 behavior and the only thing
-// a REMOTE viewer can use in any case.
+// An empty Origin means there is no preview origin to give: preview_listen_addr is
+// unset, its bind failed, or the tab is not a VS Code tab (a web tab never gets
+// one since #8960). The client then tries a pool port, else the mirror.
 type previewAuthResponse struct {
 	Origin string `json:"origin"`
 }

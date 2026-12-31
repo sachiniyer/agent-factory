@@ -12,7 +12,6 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
-	"github.com/sachiniyer/agent-factory/session"
 )
 
 // The VS Code editor's per-session, restart-STABLE origin (#2743). code-server is
@@ -38,9 +37,8 @@ func TestEditorOrigin_DiffersPerSession(t *testing.T) {
 }
 
 // TestEditorOrigin_StableAcrossRestarts is the property that separates a fix from a
-// second, quieter data loss. The web-tab derivation rotates with an in-memory secret;
-// applying that to an editor would blank its layout, its open editors and its
-// terminal history on every daemon restart. The editor's secret is persisted, so the
+// second, quieter data loss. A secret that rotated per daemon would blank an
+// editor's layout, its open editors and its terminal history on every restart. The editor's secret is persisted, so the
 // origin — and therefore the IndexedDB the browser hands back — is the same name
 // tomorrow as today.
 func TestEditorOrigin_StableAcrossRestarts(t *testing.T) {
@@ -58,16 +56,12 @@ func TestEditorOrigin_StableAcrossRestarts(t *testing.T) {
 	require.Equal(t, editorOriginLabel(first, "s1"), editorOriginLabel(second, "s1"),
 		"a session's editor origin must survive a daemon restart")
 
-	// Contrast, pinned deliberately: the WEB preview secret is ephemeral by design and
-	// keeps that lifetime. Collapsing the two would either weaken the preview posture
-	// or destroy editor state.
+	// And two managers over that home load the same one.
 	cfg := config.DefaultConfig()
 	m1, err := NewManager(cfg)
 	require.NoError(t, err)
 	m2, err := NewManager(cfg)
 	require.NoError(t, err)
-	require.NotEqual(t, m1.previewSecret, m2.previewSecret,
-		"the web-preview secret stays per-daemon — this fix must not quietly persist it")
 	require.Equal(t, m1.editorOriginSecret, m2.editorOriginSecret,
 		"the editor secret is the one that persists")
 }
@@ -108,16 +102,16 @@ func TestEditorOrigin_MintedPerSessionNotPerTab(t *testing.T) {
 	const secret = "persisted-editor-secret"
 	require.Equal(t, editorOriginLabel(secret, "s1"), editorOriginLabel(secret, "s1"),
 		"the derivation reads the session alone — no tab id enters it")
-
-	// And it is disjoint from the web-tab derivation even under an identical secret,
-	// so no editor origin can ever collide with a preview origin.
-	require.NotEqual(t, editorOriginLabel(secret, "s1"), previewTabHostLabel(secret, "s1", "t1"))
-	require.NotEqual(t, editorOriginLabel(secret, "s1"), previewTabHostLabel(secret, "s1", ""))
+	require.NotEqual(t, editorOriginLabel(secret, "s1"), editorOriginLabel(secret, "s2"))
+	require.NotEqual(t, editorOriginLabel(secret, "s1"), editorOriginLabel("other-secret", "s1"))
+	label := editorOriginLabel(secret, "s1")
+	require.True(t, isPreviewLabel(label))
+	require.LessOrEqual(t, len(label), 63, "a DNS label may not exceed 63 characters")
 }
 
 // TestEditorOrigin_MintedForAVSCodeTab drives the real path: a live VS Code tab must
-// mint the PER-SESSION, persisted-secret origin — not the per-tab ephemeral one a web
-// tab gets — and the two kinds in one session must land on different origins.
+// mint the PER-SESSION, persisted-secret origin. A web tab in the same session
+// mints none (#8960).
 //
 // This is what actually closes the leak: the editor stops sharing the SPA's origin,
 // so the browser stops handing every session's editor the same IndexedDB.
@@ -126,19 +120,14 @@ func TestEditorOrigin_MintedForAVSCodeTab(t *testing.T) {
 	m, previewAddr, sessionID, tabIDs := newPreviewOriginFixture(t, upstream.URL)
 	editorTab := addVSCodeTab(t, m, sessionID)
 
-	webOrigin := previewOriginFor(m, sessionID, tabIDs[0])
 	editorOrigin := previewOriginFor(m, sessionID, editorTab)
-	require.NotEmpty(t, webOrigin)
 	require.NotEmpty(t, editorOrigin)
-	require.NotEqual(t, webOrigin, editorOrigin,
-		"an editor and a dev-server preview in one session are different origins")
+	require.Empty(t, previewOriginFor(m, sessionID, tabIDs[0]), "a web tab gets no preview origin (#8960)")
 
 	editorLabel, ok := previewHostLabel(editorOrigin[len("http://"):])
 	require.True(t, ok)
 	require.Equal(t, editorOriginLabel(m.editorOriginSecret, sessionID), editorLabel,
 		"a vscode tab must use the PER-SESSION derivation under the persisted secret")
-	require.NotEqual(t, previewTabHostLabel(m.previewSecret, sessionID, editorTab), editorLabel,
-		"it must NOT use the per-tab ephemeral derivation — that origin dies on restart")
 
 	// A SECOND vscode tab in the same session resolves to the SAME origin: one
 	// code-server per session, so one origin and one IndexedDB.
@@ -147,12 +136,10 @@ func TestEditorOrigin_MintedForAVSCodeTab(t *testing.T) {
 		"two vscode tabs share one editor, so they must share one origin")
 
 	// Fail-safe: with no persisted secret the daemon promises no stable editor origin
-	// and the client keeps today's same-origin mirror. A WEB tab is unaffected.
+	// and the client keeps today's same-origin mirror.
 	m.editorOriginSecret = ""
 	require.Empty(t, previewOriginFor(m, sessionID, editorTab),
 		"without a persisted secret there is no stable address to promise")
-	require.NotEmpty(t, previewOriginFor(m, sessionID, tabIDs[0]),
-		"a web tab rides the ephemeral secret and is unaffected")
 	_ = previewAddr
 }
 
@@ -188,7 +175,7 @@ func addVSCodeTab(t *testing.T, m *Manager, sessionID string) string {
 // only thing under test. An "address expired" body would mean it did not.
 func TestEditorOrigin_GateAuthenticatesTheEditorOrigin(t *testing.T) {
 	upstream := echoUpstream(t, "devserver")
-	m, previewAddr, sessionID, tabIDs := newPreviewOriginFixture(t, upstream.URL)
+	m, previewAddr, sessionID, _ := newPreviewOriginFixture(t, upstream.URL)
 	editorTab := addVSCodeTab(t, m, sessionID)
 
 	editorOrigin := previewOriginFor(m, sessionID, editorTab)
@@ -207,12 +194,6 @@ func TestEditorOrigin_GateAuthenticatesTheEditorOrigin(t *testing.T) {
 		strings.Contains(body, "VS Code") || strings.Contains(body, "code-server"),
 		"expected the editor's own notice once authenticated, got: %s", body)
 
-	// And a WEB tab in the same session still authenticates under its own derivation,
-	// so the fork did not simply move the breakage to the other kind.
-	webHost := previewHostOf(t, m, previewAddr, sessionID, tabIDs[0])
-	webResp := previewHostGet(t, previewHTTPClient(), previewAddr, webHost, "/")
-	require.Equal(t, http.StatusOK, webResp.StatusCode)
-	require.Contains(t, readAllString(t, webResp), "server=devserver")
 }
 
 // TestEditorOrigin_SurvivesTheRegisteringTabClosing pins that a session's editor
@@ -391,7 +372,6 @@ func TestEditorOrigin_SurvivesADaemonRestartWithoutAReload(t *testing.T) {
 	ref, recovered := m.recoverEditorOrigin(label)
 	require.True(t, recovered, "a stable editor label must be resolvable without the per-boot registry")
 	require.Equal(t, sessionID, ref.sessionID)
-	require.Equal(t, session.TabKindVSCode, ref.kind)
 
 	// And it is registered on the way, so the derivation is paid once per boot.
 	_, nowKnown := m.previewOrigins.lookup(label)
