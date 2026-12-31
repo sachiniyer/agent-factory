@@ -21,9 +21,13 @@ type branchListingCall struct {
 func recordBranchListings(t *testing.T, m *Manager, repoID string, fail error) *[]branchListingCall {
 	t.Helper()
 	var calls []branchListingCall
+	// Resolved once, here: worktreeAdmissionLockForRepo takes m.mu, so asking
+	// for it inside the seam would deadlock exactly when the listing runs
+	// under m.mu, instead of recording that it did. The seam itself takes no
+	// lock it could wait on: TryLock never blocks.
+	admission := m.worktreeAdmissionLockForRepo(repoID)
 	prev := branchesHeldByWorktrees
 	branchesHeldByWorktrees = func(repo string) (map[string][]string, error) {
-		admission := m.worktreeAdmissionLockForRepo(repoID)
 		free := admission.TryLock()
 		if free {
 			admission.Unlock()
