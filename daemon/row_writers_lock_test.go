@@ -44,6 +44,13 @@ func rowLockHeldAtWrite(t *testing.T, m *Manager, repoID, title string) *[]bool 
 func TestTabWritesPersistUnderLock(t *testing.T) {
 	const title = "tabrowlock"
 	manager, repo := tabEventSession(t, title)
+	// The fixture seeds a row with no stable id, which the first refresh
+	// backfills through persistLegacyInstanceID, a write outside this PR. Seed
+	// the id the session already has, so every recorded write is a tab write.
+	manager.mu.Lock()
+	inst := manager.instances[daemonInstanceKey(repo.ID, title)]
+	manager.mu.Unlock()
+	seedDiskInstanceWithID(t, repo.ID, inst.ID, title, inst.Path)
 	held := rowLockHeldAtWrite(t, manager, repo.ID, title)
 
 	for _, name := range []string{"one", "two"} {
