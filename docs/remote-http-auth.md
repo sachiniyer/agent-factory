@@ -523,9 +523,7 @@ The three fixes, any one of which lets the listener bind:
 
 The refusal is scoped to network binds: the ordinary loopback default is
 tokenless too and binds normally — nothing off-box can reach it, which is
-exactly what makes the tokenless default safe. It is also scoped to the
-**control** listener: `network.preview_listen_addr` has its own origin model
-(never the control API) and is unaffected.
+exactly what makes the tokenless default safe.
 
 Note that `network.require_loopback_token = true` does **not** substitute for the token. It
 only withdraws the loopback exemption, and while `network.require_token` is `false` the
@@ -658,10 +656,7 @@ allowed_hosts = ["box.tailnet.ts.net"]
   servers ([WebKit bug 160504](https://bugs.webkit.org/show_bug.cgi?id=160504)), so
   a hostile network could point such a name at a page of its own and then rebind
   it. Nothing in af needs one here; list it in `network.allowed_hosts` if you do.
-- The preview listener (`network.preview_listen_addr`, VS Code tabs only) keeps
-  its own, stricter rule: it answers only the per-session `af….localhost` names the
-  web UI hands out — each one a credential the daemon minted — and every other
-  `Host` gets a plain 404, so `network.allowed_hosts` does not apply there. The headless agent-server is not a browser surface; its token is
+- The headless agent-server is not a browser surface; its token is
   mandatory for every peer, and it has no `Host` rule.
 
 ## Cross-site browser requests are refused
@@ -710,7 +705,7 @@ envelope, and the daemon logs it, rate-limited, without the body or the query.
   Unix socket is unchanged, so the `curl --unix-socket … -d '{}'` examples in the
   [HTTP API guide](http-api.md) keep working.
 - **Not covered, deliberately:** the web-tab and editor content under
-  `/v1/webtab/…`, and the preview listener (editors only). That content belongs to
+  `/v1/webtab/…`, and on the tab and editor ports. That content belongs to
   the app being previewed or the editor — a sandboxed frame's own requests are
   cross-site by definition — and it goes to that app's dev server or editor, never
   to af's API.

@@ -8,6 +8,29 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## The preview listener is gone (#8972)
+
+- `network.preview_listen_addr` no longer does anything. Every VS Code tab now
+  uses a port of `network.tab_origin_ports` (the default pool since v1.0.402),
+  else the shared `/v1/webtab/` address, on every kind of viewer, Safari
+  included.
+- A config that still sets the key keeps loading, also with the pool off, and
+  logs a warning once. `af config set` still accepts it, with the same warning,
+  and reports that it has no effect. This release is the last that accepts it:
+  remove it with `af config unset network.preview_listen_addr`.
+- **Each editor that used the preview listener starts with empty browser
+  storage once** (layout, open editors, terminal history), because its address
+  changes from `af<label>.localhost:<port>` to a pool port. Settings, extensions
+  and themes are kept.
+- An editor still open or bookmarked at an old `af<label>.localhost` address
+  shows the browser's "unable to connect" page, since nothing listens there any
+  more. Open the tab from af again.
+- `af daemon status` no longer prints a `preview listen:` line, and the
+  `preview_*` fields are gone from the daemon's listener status.
+  `GET /v1/preview-auth` is gone; it was an internal route of the web UI.
+- The `editor-origin-secret` file in the af home is no longer used, and can be
+  deleted.
+
 ## Web tabs reuse their ports (#8972)
 
 - A new web tab now reuses a pool port that has already served a web tab before
