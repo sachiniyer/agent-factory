@@ -1960,6 +1960,24 @@
       "notes": "#8954: web-only chrome over the browser's own copy of the terminal (xterm's scrollback). No RPC, nothing sent to the agent, no resize. Not derivable by the audit (no dedicated RPC/verb/binding), recorded here so it is never re-reported as a gap."
     },
     {
+      "id": "web.voice-input",
+      "title": "Type into a session's terminal by speaking (dictation)",
+      "tui": {
+        "status": "no",
+        "pointer": "not offered: the TUI's input path is the host terminal's own keystrokes, so the OS or emulator's own dictation types into a pane the same way, outside af's reach — the same shape as web.terminal-find"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/voice-input.ts voiceInput()/voiceButton() over window.SpeechRecognition / webkitSpeechRecognition; the header button mounts in web/src/components.ts:247 terminalChrome -> web/src/ui.ts:2893 and types into the focused pane's terminal via voiceTarget (web/src/ui.ts:516 -> web/src/terminal.ts:348); the web tab's Tell the agent box adds its own button at web/src/tell_agent.ts:274"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": "a one-shot verb's prompt argument arrives already typed; dictation is the caller's input-method concern upstream of af"
+      },
+      "verdict": "deliberate",
+      "notes": "#8736, #8797, #8798: web-only chrome over the browser's SpeechRecognition API. The recognized words land in the pane as ordinary input — nothing is submitted, no RPC is sent, and the button is aria-disabled (not hidden) with a stated reason when no terminal is shown. af has no speech-recognition engine of its own to bring to another surface, and the TUI/CLI receive any host-level dictation as ordinary input without af involved, so the capability exists only where the browser API does. Not derivable by the audit (no dedicated RPC/verb/binding), recorded here so it is never re-reported as a gap."
+    },
+    {
       "id": "wire.id-addressing",
       "title": "Address a session by its stable id rather than by title",
       "tui": {
