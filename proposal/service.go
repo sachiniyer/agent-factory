@@ -212,11 +212,18 @@ func (s *Service) sessionTarget(id string) (*resolved, error) {
 }
 
 func (s *Service) summary(r *resolved, slug string) (*Summary, error) {
-	docs, err := r.store.Docs(slug)
+	attachments, err := r.store.Attachments()
 	if err != nil {
 		return nil, err
 	}
-	ids, err := s.attachedTo(r, slug)
+	return s.summaryFrom(r, slug, attachments, s.host.SessionTitles(r.repoID))
+}
+
+// summaryFrom describes slug from attachments and titles already read, so a
+// caller that describes every proposal reads them once rather than once per
+// proposal (#8967).
+func (s *Service) summaryFrom(r *resolved, slug string, attachments, titles map[string]string) (*Summary, error) {
+	docs, err := r.store.Docs(slug)
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +231,7 @@ func (s *Service) summary(r *resolved, slug string) (*Summary, error) {
 		Slug:             slug,
 		Path:             r.store.SlugPath(slug),
 		Docs:             docs,
-		AttachedSessions: s.titles(r.repoID, ids),
+		AttachedSessions: titlesOf(titles, idsAttachedTo(attachments, slug)),
 	}, nil
 }
 
@@ -233,6 +240,10 @@ func (s *Service) attachedTo(r *resolved, slug string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return idsAttachedTo(attachments, slug), nil
+}
+
+func idsAttachedTo(attachments map[string]string, slug string) []string {
 	var ids []string
 	for id, sl := range attachments {
 		if sl == slug {
@@ -240,13 +251,16 @@ func (s *Service) attachedTo(r *resolved, slug string) ([]string, error) {
 		}
 	}
 	sort.Strings(ids)
-	return ids, nil
+	return ids
 }
 
 // titles maps session ids to titles. An unknown id maps to itself, so a stale
 // attachment still shows.
 func (s *Service) titles(repoID string, ids []string) []string {
-	byID := s.host.SessionTitles(repoID)
+	return titlesOf(s.host.SessionTitles(repoID), ids)
+}
+
+func titlesOf(byID map[string]string, ids []string) []string {
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if t, ok := byID[id]; ok {
@@ -269,9 +283,17 @@ func (s *Service) List(t Target) ([]Summary, error) {
 		return nil, err
 	}
 	out := []Summary{}
+	if len(slugs) == 0 {
+		return out, nil
+	}
+	attachments, err := r.store.Attachments()
+	if err != nil {
+		return nil, err
+	}
+	titles := s.host.SessionTitles(r.repoID)
 	edits := map[string]time.Time{}
 	for _, slug := range slugs {
-		info, err := s.summary(r, slug)
+		info, err := s.summaryFrom(r, slug, attachments, titles)
 		if err != nil {
 			return nil, err
 		}
