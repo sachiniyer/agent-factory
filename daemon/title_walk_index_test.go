@@ -124,7 +124,7 @@ func TestTitleWalkDerivesEachClaimOnce(t *testing.T) {
 
 	// The sandbox namespace reaches no tmux and no git: no held-branch probe, no
 	// runtime-name check.
-	got, err := m.nextAvailableTitleLocked(repoID, t.TempDir(), "job", "claude", runtimeNamespaceSandbox, nil, false)
+	got, err := m.nextAvailableTitleLocked(repoID, t.TempDir(), "job", "claude", runtimeNamespaceSandbox, nil, false, nil)
 	if err != nil {
 		t.Fatalf("walk: %v", err)
 	}

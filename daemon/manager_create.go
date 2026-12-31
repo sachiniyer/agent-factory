@@ -770,6 +770,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// owner and then activate the same branch or detached worktree concurrently.
 	releaseWorktreeAdmission := func() {}
 	worktreeAdmissionHeld := false
+	var branchHolds *createBranchHolds // taken under admission, before m.mu (#8861)
 	if holdWorktreeAdmission && nameNamespace == runtimeNamespaceLocalTmux {
 		// Recovery may hold admission across an intentionally unbounded worktree
 		// add and operator hook. Bound this wait before manager reservations or an
@@ -786,6 +787,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		}
 		releaseWorktreeAdmission = lock.Unlock
 		worktreeAdmissionHeld = true
+		branchHolds = m.listBranchHoldsForCreate(req, identityRoot)
 	}
 	defer func() {
 		if worktreeAdmissionHeld {
@@ -869,13 +871,13 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// archived rows included — the archived-name-reuse rename is reserved for an
 		// EXPLICIT title the caller asked for by name (below).
 		m.mu.noteStep("title suffix search")
-		title, err = m.nextAvailableTitleLocked(repo.ID, identityRoot, base, req.Program, nameNamespace, diskData, req.InPlace)
+		title, err = m.nextAvailableTitleLocked(repo.ID, identityRoot, base, req.Program, nameNamespace, diskData, req.InPlace, branchHolds)
 		if err != nil {
 			return nil, "", nil, nil, err
 		}
 		if req.InPlace {
 			m.mu.noteStep("live branch check")
-			if err := m.refuseLiveHeldBranchLocked(identityRoot, workspace, title, nameNamespace, true, diskData); err != nil {
+			if err := m.refuseLiveHeldBranchLocked(identityRoot, workspace, title, nameNamespace, true, diskData, branchHolds); err != nil {
 				return nil, "", nil, nil, err
 			}
 		}
@@ -901,7 +903,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// for a create that then did not happen, which is exactly the state the
 		// admission comment above promises this function never produces.
 		m.mu.noteStep("live branch check")
-		if err := m.refuseLiveHeldBranchLocked(identityRoot, workspace, title, nameNamespace, req.InPlace, diskData); err != nil {
+		if err := m.refuseLiveHeldBranchLocked(identityRoot, workspace, title, nameNamespace, req.InPlace, diskData, branchHolds); err != nil {
 			return nil, "", nil, nil, err
 		}
 		m.mu.noteStep("held branch check")

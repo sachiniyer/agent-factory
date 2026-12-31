@@ -471,7 +471,7 @@ func TestNextAvailableTitleRejectsMalformedBaseBeforeSuffixing(t *testing.T) {
 			manager.mu.Lock()
 			got, err := manager.nextAvailableTitleLocked(
 				"repo-id", "/tmp/repo", tc.base, "claude", runtimeNamespaceLocalTmux, nil,
-				false)
+				false, nil)
 			manager.mu.Unlock()
 
 			if err == nil {

@@ -33,13 +33,74 @@ func (m *Manager) worktreeHeldBranchesLocked(repoPath string, remote bool) map[s
 		return nil
 	}
 	resume := m.mu.subStep("git worktree list")
+	defer resume()
+	return m.listWorktreeHeldBranches(repoPath)
+}
+
+// listWorktreeHeldBranches asks git which branches its worktrees hold. A probe
+// that could not run yields nil, which never refuses (see
+// refuseHeldBranchReuseLocked).
+func (m *Manager) listWorktreeHeldBranches(repoPath string) map[string][]string {
 	held, err := branchesHeldByWorktrees(repoPath)
-	resume()
 	if err != nil {
 		m.warn().Printf("could not list worktree branch holds for %s; resolving the session title without them (a name an archived worktree holds will fail at worktree add instead of being skipped): %v", repoPath, err)
 		return nil
 	}
 	return held
+}
+
+// createBranchHolds is one create's `git worktree list`, taken before m.mu
+// while the repository's worktree admission lock is held (#8861). Listing a
+// repository with ~1,100 worktrees took 1.2 s, and under m.mu that stopped
+// every other daemon operation for as long.
+//
+// It lives only as long as the one reservation that took it: never cached
+// across creates.
+//
+// Why it is as good as a listing taken under m.mu, for the uses it serves:
+//   - Everything that can newly hold a branch through af holds the same
+//     admission lock until it is done: another create (worktree add, archived
+//     rename), restore, resume, handoff, a missing-worktree rebuild. None of
+//     them can run between this listing and its use.
+//   - What runs without admission (archive, kill, move) runs its git outside
+//     m.mu too, so a listing under m.mu was never fenced against it. Archive
+//     only moves a holder, kill and a move to a sandbox only release one, and
+//     a move to local holds its own session's branch, whose title that row
+//     already claims.
+//   - A branch someone checks out by hand in the window makes `git worktree
+//     add` refuse it. The two uses served here — the suffix walk
+//     (nextAvailableTitleLocked) and the live-branch check
+//     (refuseLiveHeldBranchLocked) — change nothing before that add, so the
+//     create fails with nothing left half done.
+//
+// The archived-name reuse changes something before the add (it relocates the
+// archive and can rename its branch), so refuseHeldBranchReuseLocked and
+// reclaimArchivedBranchLocked keep listing under m.mu, as they always did.
+type createBranchHolds struct {
+	held map[string][]string
+}
+
+// listBranchHoldsForCreate takes the listing for a create that holds worktree
+// admission, before m.mu. An explicit-title --here create never asks for it
+// (its live-branch check reads the target's own binding), so it gets nil.
+func (m *Manager) listBranchHoldsForCreate(req CreateSessionRequest, repoPath string) *createBranchHolds {
+	if req.InPlace && req.Title != "" {
+		return nil
+	}
+	return &createBranchHolds{held: m.listWorktreeHeldBranches(repoPath)}
+}
+
+// heldBranchesForCreateLocked is the create's listing when it took one before
+// m.mu, else a listing under m.mu as before. remote creates derive no local
+// branch and list nothing.
+func (m *Manager) heldBranchesForCreateLocked(holds *createBranchHolds, repoPath string, remote bool) map[string][]string {
+	if remote {
+		return nil
+	}
+	if holds != nil {
+		return holds.held
+	}
+	return m.worktreeHeldBranchesLocked(repoPath, false)
 }
 
 // branchForTitleFn is a seam so a test can count branch derivations (#8917).
@@ -187,7 +248,7 @@ func (m *Manager) refuseNonReusableTitleConflictLocked(repoID, repoPath, title s
 // the target worktree's observed branch and path. Only a positively identified
 // live lane refuses, and AF never renames, detaches, resets, or moves either
 // worktree on this path.
-func (m *Manager) refuseLiveHeldBranchLocked(repoPath, workspace, title string, namespace runtimeNameNamespace, inPlace bool, diskData []session.InstanceData) error {
+func (m *Manager) refuseLiveHeldBranchLocked(repoPath, workspace, title string, namespace runtimeNameNamespace, inPlace bool, diskData []session.InstanceData, holds *createBranchHolds) error {
 	if namespace != runtimeNamespaceLocalTmux {
 		return nil
 	}
@@ -201,7 +262,7 @@ func (m *Manager) refuseLiveHeldBranchLocked(repoPath, workspace, title string, 
 		}
 	} else {
 		branch = m.branchForTitle(title)
-		holders = m.worktreeHeldBranchesLocked(repoPath, false)[branch]
+		holders = m.heldBranchesForCreateLocked(holds, repoPath, false)[branch]
 	}
 	for _, holder := range holders {
 		lane := m.liveLaneHoldingWorktreeLocked(holder, diskData)
@@ -441,7 +502,7 @@ func archivedWorktreeHoldsBranch(archived *session.Instance, holder string) bool
 	return pathutil.ResolveForCompare(holder) == pathutil.ResolveForCompare(own)
 }
 
-func (m *Manager) nextAvailableTitleLocked(repoID, repoPath, baseTitle, program string, namespace runtimeNameNamespace, diskData []session.InstanceData, inPlace bool) (string, error) {
+func (m *Manager) nextAvailableTitleLocked(repoID, repoPath, baseTitle, program string, namespace runtimeNameNamespace, diskData []session.InstanceData, inPlace bool, holds *createBranchHolds) (string, error) {
 	// Shape errors belong to the base, not to any candidate's availability.
 	// Validate once before the suffix walk so controls do not burn all 10,000
 	// rungs and whitespace cannot turn into a punctuation-only "   -2" title.
@@ -458,7 +519,7 @@ func (m *Manager) nextAvailableTitleLocked(repoID, repoPath, baseTitle, program 
 	// So ask the one component that knows which branches are checked out
 	// somewhere, ONCE per walk, and skip those rungs instead of discovering the
 	// collision at add time.
-	heldBranches := m.worktreeHeldBranchesLocked(repoPath, namespace != runtimeNamespaceLocalTmux)
+	heldBranches := m.heldBranchesForCreateLocked(holds, repoPath, namespace != runtimeNamespaceLocalTmux)
 	// Bound the base before suffixing so a long title's "-N" survives branch
 	// truncation and each rung derives a DISTINCT branch; otherwise every rung
 	// collapses to the taken base's branch, and the walk skips all 10,000 rungs

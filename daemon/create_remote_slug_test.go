@@ -129,7 +129,7 @@ func TestNextAvailableTitleRejectsGenericRemoteHookSlug(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 
 	manager.mu.Lock()
-	got, err := manager.nextAvailableTitleLocked(repoID, repoPath, "日本語", "claude", runtimeNamespaceRemoteHook, nil, false)
+	got, err := manager.nextAvailableTitleLocked(repoID, repoPath, "日本語", "claude", runtimeNamespaceRemoteHook, nil, false, nil)
 	manager.mu.Unlock()
 	if err == nil {
 		t.Fatalf("remote hook TitleBase without a specific slug resolved to %q", got)
