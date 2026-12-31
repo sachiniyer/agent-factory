@@ -15,8 +15,8 @@ func (s *controlServer) UnsetConfigValue(req UnsetConfigValueRequest, resp *Unse
 	}
 	resp.Result = result
 	// Carry the WHOLE apply outcome to the notice, not just "the apply call returned
-	// nil" (#3397). ApplyConfig succeeding does not mean a network.listen_addr /
-	// network.preview_listen_addr rebind succeeded — a failed one keeps the OLD
+	// nil" (#3397). ApplyConfig succeeding does not mean a network.listen_addr
+	// rebind succeeded — a failed one keeps the OLD
 	// listener serving and lands in FailedListenerKeys — and this handler used to
 	// drop that half, so an unset whose rebind failed claimed "Applied" on stdout
 	// while resp.Warnings said the opposite. config.EffectNotice owns that decision

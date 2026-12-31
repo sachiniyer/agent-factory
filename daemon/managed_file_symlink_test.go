@@ -64,22 +64,6 @@ func TestWriteTokenRefusesASymlinkedTokenFile(t *testing.T) {
 	assertRefusedSymlink(t, writeToken(link, "af-minted-token"), link, target, "someone-elses-secret\n")
 }
 
-// The editor-origin secret mirrors the token deliberately (same 0700 directory,
-// same lock, same 0600 write), so it must mirror the refusal too — a second
-// hand-rolled answer here is how the two drift.
-func TestEnsureEditorOriginSecretRefusesASymlinkedSecretFile(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("AGENT_FACTORY_HOME", home)
-
-	link, target := linkedManagedFile(t, home, editorOriginSecretFileName, "")
-	// A dangling-looking EMPTY target is the interesting shape here:
-	// loadEditorOriginSecret treats an empty file as absent, so the loader falls
-	// through to minting and reaches the writer, which is the path under test.
-	_, err := ensureEditorOriginSecret()
-
-	assertRefusedSymlink(t, err, link, target, "")
-}
-
 // The VS Code owner record is af-generated process proof — written, re-read to
 // authorize a signal, then deleted. A user has no reason to link it, so a link
 // is a surprise af should report rather than resolve either way.

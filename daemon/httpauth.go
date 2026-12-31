@@ -47,11 +47,9 @@ type authGate struct {
 	expectedToken func() (string, error)
 
 	// expectedTokenForRequest, when non-nil, SUPERSEDES expectedToken: it returns
-	// the credential THIS request must present, derived from the request itself. The
-	// web-tab PREVIEW listener (#1856) sets it to the per-tab HMAC token keyed on the
-	// sid/tid in the path, so the gate authenticates PER TAB — tab A's token is never
-	// accepted on tab B's route. Like expectedToken, an error or empty return fails
-	// closed. Only the preview listener sets it; every other listener leaves it nil.
+	// the credential THIS request must present, derived from the request itself
+	// (tcpListenerAuth). Like expectedToken, an error or empty return fails closed.
+	// The control listener leaves it nil.
 	expectedTokenForRequest func(*http.Request) (string, error)
 
 	// tokenDisabled drops token enforcement for ALL peers — the require_token=false
@@ -178,8 +176,7 @@ func (g *authGate) authorizeSandbox(r *http.Request, presented string) (string, 
 }
 
 // wantToken resolves the credential this request must present. A per-request
-// resolver (expectedTokenForRequest — the preview listener's per-tab derivation)
-// supersedes the static expectedToken; every other listener uses the static one. An
+// resolver (expectedTokenForRequest) supersedes the static expectedToken; every other listener uses the static one. An
 // empty return from either fails closed at the ConstantTimeEqual in authorize.
 func (g *authGate) wantToken(r *http.Request) (string, error) {
 	if g.expectedTokenForRequest != nil {
@@ -354,7 +351,7 @@ func servePosture(w http.ResponseWriter, r *http.Request, next http.Handler, p r
 
 // withAuth wraps the daemon mux with a STATIC posture — the gate and CORS list are
 // fixed at construction. Used by the trusted unix socket (nil gate) and the
-// agent-server (fixed strict gate). The daemon's own web + preview listeners use
+// agent-server (fixed strict gate). The daemon's own web listener uses
 // withLivePosture instead so #2480 config changes apply with no rebind.
 func withAuth(next http.Handler, gate *authGate, corsOrigins []string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

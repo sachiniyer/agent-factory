@@ -45,7 +45,7 @@ func candidateHealth(l *daemonLifecycle, version string) HealthStatus {
 }
 
 func TestReleaseDuringRestoreIsAppliedWhenRestoreCompletes(t *testing.T) {
-	lifecycle, err := newDaemonLifecycle("txn-1", "", "")
+	lifecycle, err := newDaemonLifecycle("txn-1", "")
 	require.NoError(t, err)
 
 	require.NoError(t, lifecycle.releaseUpgradeProbation("txn-1"),
@@ -68,7 +68,7 @@ func TestReleaseDuringRestoreIsAppliedWhenRestoreCompletes(t *testing.T) {
 	require.Equal(t, "txn-1", lifecycle.snapshot().transactionID,
 		"the transaction id stays for the whole boot (#1947)")
 
-	ordinary, err := newDaemonLifecycle("", "", "")
+	ordinary, err := newDaemonLifecycle("", "")
 	require.NoError(t, err)
 	require.Error(t, ordinary.releaseUpgradeProbation("txn-1"),
 		"a daemon that is not an upgrade candidate is refused mid-restore as well")
@@ -80,7 +80,7 @@ func TestCandidateValidationWaitsForRestore(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("passes only once the restore has completed", func(t *testing.T) {
-		lifecycle, err := newDaemonLifecycle(journal.ID, "", "")
+		lifecycle, err := newDaemonLifecycle(journal.ID, "")
 		require.NoError(t, err)
 		polls := 0
 		upgradeRecoveryHealthFn = func() HealthStatus {
@@ -100,7 +100,7 @@ func TestCandidateValidationWaitsForRestore(t *testing.T) {
 		upgradeValidateGrace = 0 // every non-restore failure is final on its first poll
 		upgradeCandidateRestoreGrace = time.Minute
 
-		lifecycle, err := newDaemonLifecycle(journal.ID, "", "")
+		lifecycle, err := newDaemonLifecycle(journal.ID, "")
 		require.NoError(t, err)
 		polls := 0
 		upgradeRecoveryHealthFn = func() HealthStatus {
@@ -130,7 +130,7 @@ func TestCandidateValidationWaitsForRestore(t *testing.T) {
 		prevRestore := upgradeCandidateRestoreGrace
 		t.Cleanup(func() { upgradeCandidateRestoreGrace = prevRestore })
 		upgradeCandidateRestoreGrace = 20 * time.Millisecond
-		lifecycle, err := newDaemonLifecycle(journal.ID, "", "")
+		lifecycle, err := newDaemonLifecycle(journal.ID, "")
 		require.NoError(t, err)
 		upgradeRecoveryHealthFn = func() HealthStatus { return candidateHealth(lifecycle, journal.ToVersion) }
 		err = validateCandidateDaemon(ctx, journal)
@@ -171,7 +171,7 @@ func TestCommittedReentryRecoversCandidateStillRestoring(t *testing.T) {
 	journal := forwardJournal(home)
 	ctx := context.Background()
 
-	lifecycle, err := newDaemonLifecycle(journal.ID, "", "")
+	lifecycle, err := newDaemonLifecycle(journal.ID, "")
 	require.NoError(t, err)
 	polls := 0
 	upgradeRecoveryHealthFn = func() HealthStatus {
@@ -210,7 +210,7 @@ func TestApproveFromSupervisorThatSkipsRestoreWaitStillConverges(t *testing.T) {
 	home := stubForwardEnv(t)
 	journal := forwardJournal(home)
 
-	lifecycle, err := newDaemonLifecycle(journal.ID, "", "")
+	lifecycle, err := newDaemonLifecycle(journal.ID, "")
 	require.NoError(t, err)
 	releaseCandidateProbationFn = lifecycle.releaseUpgradeProbation
 

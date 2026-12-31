@@ -185,8 +185,8 @@ func RequestHostName(host string) (string, bool) {
 // foo.localhost with an attacker's address and later rebind it, which is exactly
 // the attack this check exists to stop. Bare "localhost" does not share the
 // problem in the same way: /etc/hosts maps it on a default install and is
-// consulted before DNS, and Chromium and Firefox never resolve it at all. af's own *.localhost names (per-tab preview and editor origins) are
-// served by the preview listener, whose rule admits only labels af minted.
+// consulted before DNS, and Chromium and Firefox never resolve it at all. af
+// serves nothing on a *.localhost name.
 func IsLoopbackHostName(canonical string) bool {
 	if canonical == "localhost" {
 		return true

@@ -12,8 +12,8 @@ import (
 //
 // With network.tab_origin_ports unset a daemon uses a small loopback pool of its
 // own (config.DefaultTabOriginPorts, derived from the AF home), so a viewer on
-// this machine gets every web tab, and an editor the preview listener cannot
-// serve, on a real origin of its own with no setup. "off" (or a key set to "")
+// this machine gets every web tab and every editor on a real origin of its own
+// with no setup. "off" (or a key set to "")
 // turns it off; an explicit pool is used as it always was.
 //
 // The default pool is for this machine only. It is offered only to a web UI

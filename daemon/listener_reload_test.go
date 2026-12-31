@@ -55,7 +55,7 @@ func boundWebListeners(t *testing.T, cfg *config.Config) (*Manager, *webListener
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
-	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	failed, err := wl.reconcile(m.Config())
 	require.NoError(t, err)
@@ -224,7 +224,6 @@ func TestWebListenerRebindFailureKeepsOldListenerServing(t *testing.T) {
 func TestWebListenersRebindSameAddressAfterListenerDeath(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = "127.0.0.1:0"
 	m, wl, _ := boundWebListeners(t, cfg)
 
 	tests := []struct {
@@ -240,15 +239,6 @@ func TestWebListenersRebindSameAddressAfterListenerDeath(t *testing.T) {
 				return wl.webHandle
 			},
 			isBound: func() bool { return m.lifecycle.snapshot().listeners.TCPBound },
-		},
-		{
-			name: "preview",
-			getHandle: func() *tcpListenerHandle {
-				wl.mu.Lock()
-				defer wl.mu.Unlock()
-				return wl.previewHandle
-			},
-			isBound: func() bool { return m.lifecycle.snapshot().listeners.PreviewBound },
 		},
 	}
 
@@ -296,174 +286,138 @@ func (c *readObservedConn) Read(p []byte) (int, error) {
 }
 
 func TestWebListenersRetainCloserAfterUnexpectedListenerDeath(t *testing.T) {
-	for _, kind := range []string{"control", "preview"} {
-		t.Run(kind, func(t *testing.T) {
-			t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-			cfg := config.DefaultConfig()
-			cfg.ListenAddr = ""
-			cfg.PreviewListenAddr = ""
-			if kind == "control" {
-				cfg.ListenAddr = "127.0.0.1:0"
-			} else {
-				cfg.PreviewListenAddr = "127.0.0.1:0"
-			}
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	cfg := config.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
 
-			m, err := NewManager(cfg)
-			require.NoError(t, err)
-			wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
-			m.webListeners = wl
+	m, err := NewManager(cfg)
+	require.NoError(t, err)
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
+	m.webListeners = wl
 
-			var listener *readObservedListener
-			wl.listenTCP = func(network, address string) (net.Listener, error) {
-				bound, listenErr := net.Listen(network, address)
-				if listenErr != nil {
-					return nil, listenErr
-				}
-				listener = &readObservedListener{Listener: bound, readStarted: make(chan struct{})}
-				return listener, nil
-			}
-			failed, err := wl.reconcile(m.Config())
-			require.NoError(t, err)
-			require.Empty(t, failed)
-			t.Cleanup(func() { _ = wl.close() })
-
-			state := m.lifecycle.snapshot().listeners
-			addr := state.TCPBoundAddr
-			if kind == "preview" {
-				addr = state.PreviewBoundAddr
-			}
-			conn, err := net.Dial("tcp", addr)
-			require.NoError(t, err)
-			defer conn.Close()
-			_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n")
-			require.NoError(t, err)
-			require.Eventually(t, func() bool {
-				select {
-				case <-listener.readStarted:
-					return true
-				default:
-					return false
-				}
-			}, time.Second, 10*time.Millisecond, "the server must accept and begin reading the connection")
-
-			require.NoError(t, listener.Close(), "fail the listener without tearing the server down through its handle")
-			require.Eventually(t, func() bool {
-				wl.mu.Lock()
-				defer wl.mu.Unlock()
-				if kind == "control" {
-					return wl.webConfigAddr == ""
-				}
-				return wl.previewConfigAddr == ""
-			}, time.Second, 10*time.Millisecond, "the done watcher must observe listener death")
-
-			require.NoError(t, conn.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
-			_, err = conn.Read(make([]byte, 1))
-			var netErr net.Error
-			require.ErrorAs(t, err, &netErr)
-			require.True(t, netErr.Timeout(), "the accepted connection must survive listener death before shutdown")
-
-			require.NoError(t, wl.close())
-			require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
-			_, err = conn.Read(make([]byte, 1))
-			require.Error(t, err)
-			require.False(t, errors.As(err, &netErr) && netErr.Timeout(),
-				"daemon shutdown must still reach and close the accepted connection")
-		})
+	var listener *readObservedListener
+	wl.listenTCP = func(network, address string) (net.Listener, error) {
+		bound, listenErr := net.Listen(network, address)
+		if listenErr != nil {
+			return nil, listenErr
+		}
+		listener = &readObservedListener{Listener: bound, readStarted: make(chan struct{})}
+		return listener, nil
 	}
+	failed, err := wl.reconcile(m.Config())
+	require.NoError(t, err)
+	require.Empty(t, failed)
+	t.Cleanup(func() { _ = wl.close() })
+
+	state := m.lifecycle.snapshot().listeners
+	addr := state.TCPBoundAddr
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		select {
+		case <-listener.readStarted:
+			return true
+		default:
+			return false
+		}
+	}, time.Second, 10*time.Millisecond, "the server must accept and begin reading the connection")
+
+	require.NoError(t, listener.Close(), "fail the listener without tearing the server down through its handle")
+	require.Eventually(t, func() bool {
+		wl.mu.Lock()
+		defer wl.mu.Unlock()
+		return wl.webConfigAddr == ""
+	}, time.Second, 10*time.Millisecond, "the done watcher must observe listener death")
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+	_, err = conn.Read(make([]byte, 1))
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout(), "the accepted connection must survive listener death before shutdown")
+
+	require.NoError(t, wl.close())
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	_, err = conn.Read(make([]byte, 1))
+	require.Error(t, err)
+	require.False(t, errors.As(err, &netErr) && netErr.Timeout(),
+		"daemon shutdown must still reach and close the accepted connection")
 }
 
 func TestWebListenersDisableClosesRetainedServerAfterUnexpectedListenerDeath(t *testing.T) {
-	for _, kind := range []string{"control", "preview"} {
-		t.Run(kind, func(t *testing.T) {
-			withRetireGrace(t, 200*time.Millisecond)
-			t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-			cfg := config.DefaultConfig()
-			cfg.ListenAddr = ""
-			cfg.PreviewListenAddr = ""
-			if kind == "control" {
-				cfg.ListenAddr = "127.0.0.1:0"
-			} else {
-				cfg.PreviewListenAddr = "127.0.0.1:0"
-			}
+	withRetireGrace(t, 200*time.Millisecond)
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	cfg := config.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
 
-			m, err := NewManager(cfg)
-			require.NoError(t, err)
-			wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
-			m.webListeners = wl
+	m, err := NewManager(cfg)
+	require.NoError(t, err)
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
+	m.webListeners = wl
 
-			var listener *readObservedListener
-			wl.listenTCP = func(network, address string) (net.Listener, error) {
-				bound, listenErr := net.Listen(network, address)
-				if listenErr != nil {
-					return nil, listenErr
-				}
-				listener = &readObservedListener{Listener: bound, readStarted: make(chan struct{})}
-				return listener, nil
-			}
-			failed, err := wl.reconcile(m.Config())
-			require.NoError(t, err)
-			require.Empty(t, failed)
-			t.Cleanup(func() { _ = wl.close() })
-
-			state := m.lifecycle.snapshot().listeners
-			addr := state.TCPBoundAddr
-			if kind == "preview" {
-				addr = state.PreviewBoundAddr
-			}
-			conn, err := net.Dial("tcp", addr)
-			require.NoError(t, err)
-			defer conn.Close()
-			_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n")
-			require.NoError(t, err)
-			require.Eventually(t, func() bool {
-				select {
-				case <-listener.readStarted:
-					return true
-				default:
-					return false
-				}
-			}, time.Second, 10*time.Millisecond, "the server must accept and begin reading the connection")
-
-			require.NoError(t, listener.Close(), "fail the listener without tearing the server down through its handle")
-			require.Eventually(t, func() bool {
-				wl.mu.Lock()
-				defer wl.mu.Unlock()
-				if kind == "control" {
-					return wl.webConfigAddr == "" && wl.webHandle != nil
-				}
-				return wl.previewConfigAddr == "" && wl.previewHandle != nil
-			}, time.Second, 10*time.Millisecond, "listener death must leave only the handle owning the accepted connections")
-
-			disabled := *m.Config()
-			if kind == "control" {
-				disabled.ListenAddr = ""
-			} else {
-				disabled.PreviewListenAddr = ""
-			}
-			m.storeLivePosture(&disabled)
-			failed, err = wl.reconcile(&disabled)
-			require.NoError(t, err)
-			require.Empty(t, failed)
-
-			// The connection now dies at the RETIREMENT DEADLINE rather than the
-			// instant reconcile runs (#3722): a config-driven teardown retires its
-			// listener so an in-flight reply can flush, and this connection is
-			// holding a half-written request that will never finish, so it is
-			// exactly the stalled client the deadline exists to evict. The property
-			// under test is unchanged — the retained connection must not survive —
-			// and shortening the grace keeps the assertion tight rather than
-			// widening the read deadline until anything passes. The read window is
-			// generous against that 200ms grace on purpose: a slow runner can only
-			// make the close LATE, never early, so waiting longer costs nothing and
-			// still fails outright if the connection is never closed at all.
-			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-			_, err = conn.Read(make([]byte, 1))
-			var netErr net.Error
-			require.Error(t, err)
-			require.False(t, errors.As(err, &netErr) && netErr.Timeout(),
-				"disabling a dead listener must close its retained accepted connections")
-		})
+	var listener *readObservedListener
+	wl.listenTCP = func(network, address string) (net.Listener, error) {
+		bound, listenErr := net.Listen(network, address)
+		if listenErr != nil {
+			return nil, listenErr
+		}
+		listener = &readObservedListener{Listener: bound, readStarted: make(chan struct{})}
+		return listener, nil
 	}
+	failed, err := wl.reconcile(m.Config())
+	require.NoError(t, err)
+	require.Empty(t, failed)
+	t.Cleanup(func() { _ = wl.close() })
+
+	state := m.lifecycle.snapshot().listeners
+	addr := state.TCPBoundAddr
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		select {
+		case <-listener.readStarted:
+			return true
+		default:
+			return false
+		}
+	}, time.Second, 10*time.Millisecond, "the server must accept and begin reading the connection")
+
+	require.NoError(t, listener.Close(), "fail the listener without tearing the server down through its handle")
+	require.Eventually(t, func() bool {
+		wl.mu.Lock()
+		defer wl.mu.Unlock()
+		return wl.webConfigAddr == "" && wl.webHandle != nil
+	}, time.Second, 10*time.Millisecond, "listener death must leave only the handle owning the accepted connections")
+
+	disabled := *m.Config()
+	disabled.ListenAddr = ""
+	m.storeLivePosture(&disabled)
+	failed, err = wl.reconcile(&disabled)
+	require.NoError(t, err)
+	require.Empty(t, failed)
+
+	// The connection now dies at the RETIREMENT DEADLINE rather than the
+	// instant reconcile runs (#3722): a config-driven teardown retires its
+	// listener so an in-flight reply can flush, and this connection is
+	// holding a half-written request that will never finish, so it is
+	// exactly the stalled client the deadline exists to evict. The property
+	// under test is unchanged — the retained connection must not survive —
+	// and shortening the grace keeps the assertion tight rather than
+	// widening the read deadline until anything passes. The read window is
+	// generous against that 200ms grace on purpose: a slow runner can only
+	// make the close LATE, never early, so waiting longer costs nothing and
+	// still fails outright if the connection is never closed at all.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err = conn.Read(make([]byte, 1))
+	var netErr net.Error
+	require.Error(t, err)
+	require.False(t, errors.As(err, &netErr) && netErr.Timeout(),
+		"disabling a dead listener must close its retained accepted connections")
 }
 
 // heldTCPListener reserves a listening socket on host's :0 and returns its
@@ -851,141 +805,6 @@ func TestWebListenerSamePortLeadingZeroPortAppliesLive(t *testing.T) {
 	require.Equal(t, http.StatusOK, getStatus(t, "127.0.0.1:"+port, "/v1/health"))
 }
 
-// TestWebListenerSamePortWideningBlockedBySiblingKeepsHandle pins the sibling
-// half of the gate: when the OTHER managed listener also overlaps the requested
-// wildcard — control on 127.0.0.1:P, preview on 127.0.0.2:P, request 0.0.0.0:P —
-// releasing the control listener cannot make the retry succeed (the sibling
-// still owns part of the port), so the gate must decline release-then-bind and
-// leave the SAME handle serving.
-func TestWebListenerSamePortWideningBlockedBySiblingKeepsHandle(t *testing.T) {
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = ""
-	m, wl, oldAddr := boundWebListeners(t, cfg)
-	port := boundPort(t, oldAddr)
-
-	// Record a sibling bound address on the same port — two distinct specific
-	// addresses on one port coexist, so this is a real shape. Only the bound
-	// string is read by the gate; no socket has to exist on 127.0.0.2.
-	wl.mu.Lock()
-	wl.previewBoundAddr = "127.0.0.2:" + port
-	before := wl.webHandle
-	wl.mu.Unlock()
-
-	// Deny the wildcard through the seam rather than relying on the kernel:
-	// BSD/macOS SO_REUSEADDR semantics let 0.0.0.0:P bind over a held
-	// 127.0.0.1:P, so only Linux produces the EADDRINUSE this test needs.
-	newAddr := "0.0.0.0:" + port
-	wl.listenTCP = func(network, address string) (net.Listener, error) {
-		if address == newAddr {
-			return nil, fmt.Errorf("listen %s: %w", address, syscall.EADDRINUSE)
-		}
-		return net.Listen(network, address)
-	}
-
-	next := *m.Config()
-	next.ListenAddr = newAddr
-	next.AllowUnauthenticatedNetwork = true // #5137: the wildcard target needs the opt-in
-	m.storeLivePosture(&next)
-
-	failed, rerr := wl.reconcile(&next)
-	require.Error(t, rerr, "widening onto a port the sibling shares must fail")
-	require.Contains(t, failed, "network.listen_addr")
-
-	wl.mu.Lock()
-	after := wl.webHandle
-	wl.mu.Unlock()
-	require.Same(t, before, after,
-		"when the sibling also blocks the wildcard, releasing ours cannot help — the handle must not bounce")
-	require.Equal(t, http.StatusOK, getStatus(t, oldAddr, "/v1/health"))
-	require.Equal(t, oldAddr, m.lifecycle.snapshot().listeners.TCPBoundAddr)
-}
-
-// TestWebListenerIPv4WildcardRequestSeesIPv6Sibling pins the request-side
-// family rule: control on 127.0.0.1:P with the preview sibling bound on
-// [::1]:P, control asked to widen to 0.0.0.0:P. Go binds a requested 0.0.0.0
-// as a dual-stack [::] socket, so on Linux that bind still collides with the
-// v6 sibling — classifying the request as IPv4-only misses the sibling and
-// releases the healthy control listener for a retry that cannot succeed.
-// The gate must see the sibling and decline, leaving the SAME handle serving.
-func TestWebListenerIPv4WildcardRequestSeesIPv6Sibling(t *testing.T) {
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = "0.0.0.0:0" // configured, so the sibling is not torn down
-	m, wl, oldAddr := boundWebListeners(t, cfg)
-	port := boundPort(t, oldAddr)
-
-	// Record the sibling on an IPv6-specific address on the same port — only
-	// the bound string feeds the gate; no socket on [::1] has to exist.
-	wl.mu.Lock()
-	wl.previewBoundAddr = "[::1]:" + port
-	before := wl.webHandle
-	wl.mu.Unlock()
-
-	// Deny the wildcard through the seam, persistently — the retry after the
-	// sibling step must meet the same denial so the shape stays deferred.
-	newAddr := "0.0.0.0:" + port
-	wl.listenTCP = func(network, address string) (net.Listener, error) {
-		if address == newAddr {
-			return nil, fmt.Errorf("listen %s: %w", address, syscall.EADDRINUSE)
-		}
-		return net.Listen(network, address)
-	}
-
-	next := *m.Config()
-	next.ListenAddr = newAddr
-	next.AllowUnauthenticatedNetwork = true // #5137: the wildcard target needs the opt-in
-	m.storeLivePosture(&next)
-
-	failed, rerr := wl.reconcile(&next)
-	require.Error(t, rerr, "widening onto a port a v6 sibling shares must fail")
-	require.Contains(t, failed, "network.listen_addr")
-
-	wl.mu.Lock()
-	after := wl.webHandle
-	wl.mu.Unlock()
-	require.Same(t, before, after,
-		"a requested 0.0.0.0 binds dual-stack and still collides with the [::1] sibling — releasing ours cannot help")
-	require.Equal(t, http.StatusOK, getStatus(t, oldAddr, "/v1/health"))
-	require.Equal(t, oldAddr, m.lifecycle.snapshot().listeners.TCPBoundAddr)
-}
-
-// TestWebListenerSamePortSiblingMovedInSameApplyRetries: when ONE apply both
-// widens the control listener onto the sibling's port AND tears the sibling
-// down, the sibling-decline must not stick — after the preview step runs, the
-// blocker is gone, so reconcile retries the declined bind and the widening
-// applies live.
-func TestWebListenerSamePortSiblingMovedInSameApplyRetries(t *testing.T) {
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = "0.0.0.0:0" // a real preview listener, so its teardown runs
-	m, wl, oldAddr := boundWebListeners(t, cfg)
-	port := boundPort(t, oldAddr)
-
-	// Record the preview sibling on the SAME port on a distinct specific
-	// address — the shape that blocks the control widening. Only the bound
-	// string feeds the gate; no socket on 127.0.0.2 is needed.
-	wl.mu.Lock()
-	wl.previewBoundAddr = "127.0.0.2:" + port
-	wl.mu.Unlock()
-
-	next := *m.Config()
-	next.ListenAddr = "0.0.0.0:" + port
-	next.AllowUnauthenticatedNetwork = true // #5137: the wildcard target needs the opt-in
-	next.PreviewListenAddr = ""             // torn down in the same apply — the blocker leaves
-	m.storeLivePosture(&next)
-
-	failed, err := wl.reconcile(&next)
-	require.NoError(t, err, "once the sibling leaves the port the retried widening must apply (#5140)")
-	require.Empty(t, failed)
-
-	boundHost, boundP, err := net.SplitHostPort(m.lifecycle.snapshot().listeners.TCPBoundAddr)
-	require.NoError(t, err)
-	require.Equal(t, port, boundP)
-	require.True(t, net.ParseIP(boundHost).IsUnspecified())
-	require.Equal(t, http.StatusOK, getStatus(t, "127.0.0.1:"+port, "/v1/health"))
-}
-
 // TestWebListenerSamePortIPv6WideningAppliesLive covers the family the OpError
 // can lose: net.Listen("tcp", "[::]:P") may report the Addr of its last
 // internal bind attempt as 0.0.0.0:P, so the gate must take the requested
@@ -1017,251 +836,6 @@ func TestWebListenerSamePortIPv6WideningAppliesLive(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, port, boundP)
 	require.True(t, net.ParseIP(boundHost).IsUnspecified())
-}
-
-// TestWebListenerSiblingOnlyConflictRetriesAfterSiblingLeaves pins the
-// sibling-only shape: control moves A:P → B:P where B:P belongs to the sibling —
-// our own listener does not overlap at all, so there is nothing to release —
-// but the same apply tears the sibling down, so the declined bind must be
-// retried after the sibling's step and apply live.
-func TestWebListenerSiblingOnlyConflictRetriesAfterSiblingLeaves(t *testing.T) {
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = "0.0.0.0:0" // real preview listener so its teardown runs
-	m, wl, oldAddr := boundWebListeners(t, cfg)
-	port := boundPort(t, oldAddr)
-
-	target := "127.0.0.2:" + port
-	// The sibling records the target as ITS bound address — distinct specifics
-	// on one port coexist, so this is a real shape — and the seam denies only
-	// the first attempt at it. Later binds get a real loopback socket, so
-	// nothing here depends on 127.0.0.2 being assignable in the environment.
-	wl.mu.Lock()
-	wl.previewBoundAddr = target
-	wl.mu.Unlock()
-	denied := false
-	wl.listenTCP = func(network, address string) (net.Listener, error) {
-		if address == target && !denied {
-			denied = true
-			return nil, fmt.Errorf("listen %s: %w", address, syscall.EADDRINUSE)
-		}
-		return net.Listen(network, "127.0.0.1:0")
-	}
-
-	next := *m.Config()
-	next.ListenAddr = target
-	next.PreviewListenAddr = "" // the sibling leaves the port in the same apply
-	m.storeLivePosture(&next)
-
-	failed, err := wl.reconcile(&next)
-	require.NoError(t, err, "once the sibling vacates the address the retried move must apply (#5140)")
-	require.Empty(t, failed)
-	require.Equal(t, target, wl.webConfigAddress())
-	require.Equal(t, http.StatusOK,
-		getStatus(t, m.lifecycle.snapshot().listeners.TCPBoundAddr, "/v1/health"))
-}
-
-// TestWebListenerTwoWaySwapAppliesLive pins the mutual-block shape: control on
-// 127.0.0.1:P moves to 127.0.0.2:P while the preview sibling moves from
-// (recorded as) 127.0.0.2:P to 127.0.0.1:P — each request names the address
-// the OTHER listener is holding, so both first binds come back
-// sibling-declined and a single-listener retry can never free either port.
-// Reconcile must retire BOTH listeners and rebind them in turn, applying the
-// whole swap live instead of deferring two valid changes forever.
-func TestWebListenerTwoWaySwapAppliesLive(t *testing.T) {
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = "127.0.0.1:0" // a real preview listener so its release runs
-	m, wl, oldAddr := boundWebListeners(t, cfg)
-	port := boundPort(t, oldAddr)
-
-	// The preview listener's REAL bound address is a second loopback socket on
-	// its own ephemeral port; the gate is fed 127.0.0.2:P — the address the
-	// control request will name — while previewBoundAddr-vs-real drift does not
-	// matter anywhere else in this test.
-	wl.mu.Lock()
-	previewRealAddr := wl.previewBoundAddr
-	wl.previewBoundAddr = "127.0.0.2:" + port
-	wl.mu.Unlock()
-
-	// The control bind to 127.0.0.2:P is denied through the seam only WHILE the
-	// preview sibling still holds its real socket — a probe bind on the real
-	// preview port is the witness. That is exactly the release ordering under
-	// test: a single-listener retry leaves the sibling bound (deny), the swap
-	// path's coordinated release frees it first (allow, redirected to loopback
-	// so nothing depends on 127.0.0.2 being assignable).
-	webTarget := "127.0.0.2:" + port
-	previewTarget := "127.0.0.1:" + port
-	realBound := map[string]net.Addr{}
-	wl.listenTCP = func(network, address string) (net.Listener, error) {
-		switch address {
-		case webTarget:
-			if probe, perr := net.Listen(network, previewRealAddr); perr == nil {
-				probe.Close()
-			} else {
-				return nil, fmt.Errorf("listen %s: %w", address, syscall.EADDRINUSE)
-			}
-		case previewTarget:
-			// The preview's target IS the control listener's bound address —
-			// the mutual conflict this test exists for. Deny it while the
-			// control listener still claims that address so the first attempt
-			// declines like the real bind did and both sides enter
-			// swapWebPreviewLocked; after the coordinated release has moved
-			// the control claim to 127.0.0.2:P, the bind lands.
-			if wl.webBoundAddr == address {
-				return nil, fmt.Errorf("listen %s: %w", address, syscall.EADDRINUSE)
-			}
-		}
-		l, err := reportedAddrBind(network, address)
-		if err == nil {
-			realBound[address] = l.(*reportedAddrListener).RealAddr()
-		}
-		return l, err
-	}
-
-	next := *m.Config()
-	next.ListenAddr = webTarget
-	next.PreviewListenAddr = previewTarget // preview takes the control listener's home
-	m.storeLivePosture(&next)
-
-	failed, rerr := wl.reconcile(&next)
-	require.NoError(t, rerr, "a two-way sibling swap must converge, not defer both sides (#5140)")
-	require.Empty(t, failed)
-	require.Equal(t, webTarget, wl.webConfigAddress())
-
-	wl.mu.Lock()
-	previewConfigAddr, previewBoundAddr := wl.previewConfigAddr, wl.previewBoundAddr
-	webHandle := wl.webHandle
-	wl.mu.Unlock()
-	require.Equal(t, "127.0.0.1:"+port, previewConfigAddr)
-	require.Equal(t, "127.0.0.1:"+port, previewBoundAddr)
-	require.NotNil(t, webHandle)
-	// The moved control listener reports the swap target's address through the
-	// seam's fake Addr(); dial the socket's real bound address instead.
-	require.Equal(t, http.StatusOK, getStatus(t, realBound[webTarget].String(), "/v1/health"))
-}
-
-// TestWebListenerTwoWaySwapRestoresPairWhenSecondHalfFails pins the failure
-// half of the swap: control 127.0.0.1:P → 127.0.0.2:P and preview
-// 127.0.0.2:P → 127.0.0.1:P is a realizable exchange, but the preview bind
-// still fails (a squatter took the freshly released address in the gap). The
-// control move then OWNS the preview rollback target — the apply must undo the
-// control half too so both listeners come back, not strand the preview.
-func TestWebListenerTwoWaySwapRestoresPairWhenSecondHalfFails(t *testing.T) {
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = "127.0.0.1:0" // a real preview listener
-	m, wl, oldAddr := boundWebListeners(t, cfg)
-	port := boundPort(t, oldAddr)
-	oldPreviewConfig := wl.previewConfigAddr
-
-	wl.mu.Lock()
-	wl.previewBoundAddr = "127.0.0.2:" + port
-	wl.mu.Unlock()
-
-	// The seam models the squatter on wl state — safe, the listener mutex is
-	// held for the whole reconcile: a bind aimed at a contested address is
-	// denied while the OTHER claimant still holds a bound address, and allowed
-	// once that claimant has been released. On the fixed path the preview
-	// rollback only reaches 127.0.0.2:P after the control move was undone; on
-	// the un-fixed path it meets a still-moved control claim and is denied,
-	// stranding the preview listener.
-	//
-	// Every bind resolves through reportedAddrBind: the real socket sits on an
-	// anonymous loopback port while Addr() reports the contested endpoint. The
-	// control rollback's re-bind of 127.0.0.1:P can therefore never lose the
-	// port it actually freed to a third-party allocation on the shared CI host
-	// — the flake this test hit as an unreproducible EADDRINUSE (#6549).
-	webTarget := "127.0.0.2:" + port
-	previewTarget := "127.0.0.1:" + port
-	realBound := map[string]net.Addr{}
-	wl.listenTCP = func(network, address string) (net.Listener, error) {
-		switch address {
-		case webTarget, previewTarget:
-			if wl.webBoundAddr != "" {
-				return nil, fmt.Errorf("listen %s: %w", address, syscall.EADDRINUSE)
-			}
-		}
-		l, err := reportedAddrBind(network, address)
-		if err == nil {
-			realBound[address] = l.(*reportedAddrListener).RealAddr()
-		}
-		return l, err
-	}
-
-	next := *m.Config()
-	next.ListenAddr = webTarget
-	next.PreviewListenAddr = previewTarget
-	m.storeLivePosture(&next)
-
-	failed, rerr := wl.reconcile(&next)
-	require.Error(t, rerr, "a swap whose second half cannot land reports deferred")
-	require.Contains(t, failed, "network.listen_addr")
-	require.Contains(t, failed, "network.preview_listen_addr")
-
-	wl.mu.Lock()
-	previewHandle, previewConfigAddr := wl.previewHandle, wl.previewConfigAddr
-	webBoundAddr, webHandle := wl.webBoundAddr, wl.webHandle
-	wl.mu.Unlock()
-	require.NotNil(t, previewHandle,
-		"undoing the control move frees the preview listener's home — it must come back")
-	require.Equal(t, oldPreviewConfig, previewConfigAddr)
-	require.Equal(t, oldAddr, webBoundAddr,
-		"the control listener must be restored to the address it was moved off")
-	require.NotNil(t, webHandle)
-	// The restored listener REPORTS oldAddr through the seam's fake Addr();
-	// dial the socket's real bound address to prove it serves.
-	require.Equal(t, http.StatusOK,
-		getStatus(t, realBound["127.0.0.1:"+port].String(), "/v1/health"))
-}
-
-// TestWebListenerMutualDeclineIsNotASwap pins the preflight on the swap path:
-// control on 127.0.0.1:P and the preview sibling on 127.0.0.2:P are BOTH asked
-// for 0.0.0.0:P — the requests overlap each other, so the mutual
-// sibling-decline is not a realizable exchange: releasing both would let the
-// first bind claim the wildcard and strand the second listener's rollback.
-// Both handles must survive and both changes must report deferred.
-func TestWebListenerMutualDeclineIsNotASwap(t *testing.T) {
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = "127.0.0.1:0" // a real preview listener
-	m, wl, oldAddr := boundWebListeners(t, cfg)
-	port := boundPort(t, oldAddr)
-
-	// Only the bound string feeds the gate; no socket on 127.0.0.2 is needed.
-	wl.mu.Lock()
-	wl.previewBoundAddr = "127.0.0.2:" + port
-	beforeWeb := wl.webHandle
-	beforePreview := wl.previewHandle
-	wl.mu.Unlock()
-
-	newAddr := "0.0.0.0:" + port
-	wl.listenTCP = func(network, address string) (net.Listener, error) {
-		if address == newAddr {
-			return nil, fmt.Errorf("listen %s: %w", address, syscall.EADDRINUSE)
-		}
-		return net.Listen(network, address)
-	}
-
-	next := *m.Config()
-	next.ListenAddr = newAddr
-	next.AllowUnauthenticatedNetwork = true // #5137: the wildcard target needs the opt-in
-	next.PreviewListenAddr = newAddr
-	m.storeLivePosture(&next)
-
-	failed, rerr := wl.reconcile(&next)
-	require.Error(t, rerr, "both sides asking for the same wildcard cannot both bind — defer")
-	require.Contains(t, failed, "network.listen_addr")
-	require.Contains(t, failed, "network.preview_listen_addr")
-
-	wl.mu.Lock()
-	webHandle, previewHandle := wl.webHandle, wl.previewHandle
-	wl.mu.Unlock()
-	require.Same(t, beforeWeb, webHandle,
-		"the requests overlap each other — releasing both can only strand a listener")
-	require.Same(t, beforePreview, previewHandle,
-		"the requests overlap each other — releasing both can only strand a listener")
-	require.Equal(t, http.StatusOK, getStatus(t, oldAddr, "/v1/health"))
 }
 
 // TestWebListenerSameEndpointRespellingKeepsSandboxCredentials: a change that
@@ -1339,38 +913,6 @@ func TestWebListenerSamePortSwapFlushesInflightRequest(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, getStatus(t, "127.0.0.1:"+port, "/v1/hang"),
 		"the widened listener serves on loopback (/v1/hang returns immediately once released)")
-}
-
-// TestPreviewListenerSamePortNarrowingAppliesLive keeps the pair honest (#3012):
-// the preview listener shares the same-port overlap shape, so it takes the same
-// release-then-bind path rather than failing live with EADDRINUSE.
-func TestPreviewListenerSamePortNarrowingAppliesLive(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = ""
-	cfg.PreviewListenAddr = "0.0.0.0:0"
-	m, err := NewManager(cfg)
-	require.NoError(t, err)
-	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
-	m.webListeners = wl
-	failed, err := wl.reconcile(m.Config())
-	require.NoError(t, err)
-	require.Empty(t, failed)
-	t.Cleanup(func() { _ = wl.close() })
-
-	oldBound := m.lifecycle.snapshot().listeners.PreviewBoundAddr
-	require.NotEmpty(t, oldBound, "the preview listener must be bound")
-	port := boundPort(t, oldBound)
-
-	newAddr := "127.0.0.1:" + port
-	next := *m.Config()
-	next.PreviewListenAddr = newAddr
-	m.storeLivePosture(&next)
-
-	failed, err = wl.reconcile(&next)
-	require.NoError(t, err, "a same-port preview narrowing must apply live (#5140)")
-	require.Empty(t, failed)
-	require.Equal(t, newAddr, m.lifecycle.snapshot().listeners.PreviewBoundAddr)
 }
 
 // A listener rebind, an opt-out and an unexpected death no longer revoke sandbox

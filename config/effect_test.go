@@ -93,7 +93,7 @@ func TestKeyEffectClassClassifiesDottedLeavesByBase(t *testing.T) {
 // bind-new-before-close left the old listener serving. The notice must not
 // contradict the warning the same save surface prints beside it.
 func TestEffectNoticeReportsAFailedListenerRebindAsDeferred(t *testing.T) {
-	for _, key := range []string{"network.listen_addr", "network.preview_listen_addr"} {
+	for _, key := range []string{"network.listen_addr"} {
 		n := EffectNotice(key, ApplyOutcome{DaemonApply: DaemonApplyApplied, FailedListenerKeys: []string{key}})
 		if strings.Contains(n, "using the new value now") {
 			t.Errorf("%s: a failed rebind must never be reported as live, got %q", key, n)
@@ -137,7 +137,6 @@ func TestEffectNoticeMatchesFailedListenerKeysAcrossAliasSpellings(t *testing.T)
 		{"written key is the legacy alias", "listen_addr", "network.listen_addr"},
 		{"failed key is the legacy alias", "network.listen_addr", "listen_addr"},
 		{"both are the legacy alias", "listen_addr", "listen_addr"},
-		{"preview, written as the alias", "preview_listen_addr", "network.preview_listen_addr"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := EffectNotice(tc.key, ApplyOutcome{DaemonApply: DaemonApplyApplied, FailedListenerKeys: []string{tc.failed}})
@@ -159,7 +158,7 @@ func TestEffectNoticeMatchesFailedListenerKeysAcrossAliasSpellings(t *testing.T)
 // same apply report deferred. Only the key that failed did not take effect.
 func TestEffectNoticeIgnoresAnUnrelatedFailedListenerKey(t *testing.T) {
 	outcome := ApplyOutcome{DaemonApply: DaemonApplyApplied, FailedListenerKeys: []string{"network.listen_addr"}}
-	for _, key := range []string{"network.preview_listen_addr", "network.require_token", "default_program"} {
+	for _, key := range []string{"network.require_token", "default_program"} {
 		n := EffectNotice(key, outcome)
 		if !strings.Contains(n, "using the new value now") {
 			t.Errorf("%s applied fine in this apply and should still report live, got %q", key, n)

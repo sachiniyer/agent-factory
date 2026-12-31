@@ -84,9 +84,8 @@ type SetResult struct {
 //
 // network.require_loopback_token is deliberately absent too: it is inert while
 // require_token is false (tokenDisabled short-circuits the gate), so it neither
-// creates nor rescues the exposure. network.preview_listen_addr is a separate
-// listener that never serves the control plane, so it is governed by its own
-// notice (PreviewListenerExposureNotice) and stays warning-only.
+// creates nor rescues the exposure. network.preview_listen_addr is retired
+// (#8972) and binds nothing, so it only warns.
 func listenerWriteRefusal(key string, resulting *Config) string {
 	switch canonicalConfigKey(key) {
 	case "network.listen_addr", "network.require_token":
@@ -122,21 +121,6 @@ func listenerWriteRefusal(key string, resulting *Config) string {
 // itself stays silent too: opting in IS the acknowledgement, so warning about
 // it would be noise.
 //
-// network.preview_listen_addr is the parallel surface for the web-tab preview
-// listener (#1856). It has NO "other half" pairing: the preview origin never
-// serves the control plane, and its own credential is the per-tab hostname, so
-// the notice depends on preview_listen_addr ALONE and does NOT gate on
-// network.require_token (see PreviewListenerExposureNotice). That notice replaces
-// the control-plane text and the ListenerServesUnauthenticatedNetwork gate for
-// this case, and warns whenever the resulting preview bind is network-reachable
-// — matching this emitter's "warn on every exposed write of the changed key"
-// discipline, so an operator moving an ALREADY network-bound preview between
-// two non-loopback addresses is still warned (the apply-time transition emitter
-// in daemon/config_apply.go handles the once-per-transition INTO exposure, and
-// is not transition-gated for "still exposed, just moving"). The flat alias
-// spelling "preview_listen_addr" canonicalizes to "network.preview_listen_addr"
-// before the switch, so both CLI spellings warn.
-//
 // The exposure test is ListenerServesUnauthenticatedNetwork — the SAME predicate
 // the daemon's refusal builds on, itself built on the IsLoopbackListenAddr the
 // token gate derives from. Two definitions of "is this exposed" drifting apart
@@ -150,12 +134,11 @@ func exposureWarning(cfg *Config, key string) string {
 	case "network.listen_addr", "network.require_token":
 		return ListenerExposureNotice(cfg)
 	case "network.preview_listen_addr":
-		// PreviewListenerExposureNotice is itself non-transition-gated: it returns
-		// a notice whenever cfg.PreviewListenAddr is non-empty and non-loopback,
-		// so a write that moves an already-exposed preview between two non-loopback
-		// addresses still warns — parity with the control-plane case above, which
-		// warns on every exposed write of the changed key.
-		return PreviewListenerExposureNotice(cfg)
+		// Retired (#8972): a write that leaves it set is told it does nothing.
+		if cfg.PreviewListenAddr != "" {
+			return RetiredPreviewListenAddrMessage
+		}
+		return ""
 	default:
 		return ""
 	}

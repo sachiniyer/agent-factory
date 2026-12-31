@@ -192,7 +192,7 @@ func UnsetGlobalConfigValue(key string) (UnsetConfigValueResponse, error) {
 	}
 	resp.Result = result
 	// The whole apply outcome, not just "the apply poke returned nil" (#3397): a
-	// network.listen_addr / network.preview_listen_addr rebind that failed left the
+	// network.listen_addr rebind that failed left the
 	// OLD listener serving, and this surface used to report that as "Applied".
 	// Keep dial failure distinct from an RPC error: only the former means
 	// no daemon was reached (recorded explicitly — unset reports unknown, #4482).

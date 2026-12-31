@@ -22,8 +22,7 @@ import (
 // The mirror (/v1/webtab/) runs a previewed page with an opaque origin, which is
 // what keeps it away from the web UI's token, but it also means the page's own
 // server is cross-origin to it: its fetch() calls fail, and localStorage throws.
-// The preview listener's *.localhost origins fix that only for a browser on the
-// daemon's machine. The editor's port pool (editor_port_origin.go) already gives a
+// The editor's port pool (editor_port_origin.go) already gives a
 // REMOTE viewer a real origin per session; this file hands the same pool's ports
 // to web tabs too, one port per tab, so a site works unchanged from another device
 // behind tailscale serve.

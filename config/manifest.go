@@ -234,7 +234,7 @@ var configManifest = []ManifestEntry{
 		Key:        "network.preview_listen_addr",
 		Type:       "string",
 		Default:    `""`,
-		Purpose:    "Address for a separate per-session VS Code editor origin, kept apart from the main interface · off by default; it hosts VS Code tabs only and never the control API, and it works for same-machine viewing only. Web tabs use network.tab_origin_ports.",
+		Purpose:    "Retired (#8972): no longer does anything. VS Code tabs use network.tab_origin_ports. Still accepted for one release, with a warning; remove it with `af config unset network.preview_listen_addr`.",
 		Tier:       TierAdvanced,
 		Settable:   true,
 		Sources:    sourceGlobalOnly,

@@ -210,7 +210,7 @@ func (f *webTabPortFixture) serveControl(t *testing.T, requireToken bool) (strin
 	c.RequireToken = requireToken
 	c.RequireLoopbackToken = requireToken
 	f.m.storeLivePosture(&c)
-	wl := newWebListeners(f.m, newHTTPMux(f.cs), newPreviewMux(f.cs))
+	wl := newWebListeners(f.m, newHTTPMux(f.cs))
 	f.m.webListeners = wl
 	failed, err := wl.reconcile(&c)
 	require.NoError(t, err)
@@ -533,4 +533,11 @@ func TestTabOpen_NoPageIsServedAtATokenURL(t *testing.T) {
 	f.cs.tabOpenHandler(rec, httptest.NewRequest(http.MethodGet, tabOpenPath+"?session=&tab=x", nil))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.False(t, f.allocated(third))
+}
+
+func mustTokenPath(t *testing.T) string {
+	t.Helper()
+	p, err := TokenPath()
+	require.NoError(t, err)
+	return p
 }

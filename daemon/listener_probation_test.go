@@ -44,7 +44,7 @@ func upgradeCandidateListeners(t *testing.T, cfg *config.Config, transactionID s
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	m, err := newManagerShellForDaemon(cfg, transactionID)
 	require.NoError(t, err)
-	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	t.Cleanup(func() { _ = wl.close() })
 	return m, wl

@@ -304,7 +304,7 @@ func TestAwaitActivation_WaitsThenReturns(t *testing.T) {
 }
 
 func TestReleaseUpgradeProbation(t *testing.T) {
-	lifecycle, err := newDaemonLifecycle("txn-1", "", "")
+	lifecycle, err := newDaemonLifecycle("txn-1", "")
 	if err != nil {
 		t.Fatalf("newDaemonLifecycle: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestReleaseUpgradeProbation(t *testing.T) {
 	}
 
 	// A daemon that never entered probation cannot be released.
-	ordinary, err := newDaemonLifecycle("", "", "")
+	ordinary, err := newDaemonLifecycle("", "")
 	if err != nil {
 		t.Fatalf("newDaemonLifecycle: %v", err)
 	}

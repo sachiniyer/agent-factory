@@ -434,12 +434,11 @@ func TestPrintDaemonStatusHumanRefusedListener(t *testing.T) {
 	printDaemonStatusHuman(cmd, daemonStatusInfo{
 		Running: true,
 		Listeners: &daemon.DaemonListenerStatus{
-			HTTPUnixBound:     true,
-			TCPConfigured:     true,
-			TCPListenAddr:     "0.0.0.0:8443",
-			TCPBound:          false,
-			TCPRefusalReason:  "network.listen_addr \"0.0.0.0:8443\" is reachable from the network … refused",
-			PreviewConfigured: false,
+			HTTPUnixBound:    true,
+			TCPConfigured:    true,
+			TCPListenAddr:    "0.0.0.0:8443",
+			TCPBound:         false,
+			TCPRefusalReason: "network.listen_addr \"0.0.0.0:8443\" is reachable from the network … refused",
 		},
 		ControlSocket:     "/h/daemon.sock",
 		ControlSocketFile: true,

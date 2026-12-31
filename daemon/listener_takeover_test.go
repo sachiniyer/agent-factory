@@ -85,7 +85,7 @@ func TestSecondHomeDaemonNeverTakesDefaultPortFromForeignDaemon(t *testing.T) {
 	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
-	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	t.Cleanup(func() { _ = wl.close() })
 
@@ -131,7 +131,7 @@ func takeoverFixture(t *testing.T) (wl *webListeners, defHome, myHome string) {
 	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
-	wl = newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl = newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	t.Cleanup(func() { _ = wl.close() })
 	return wl, defHome, myHome
@@ -676,7 +676,7 @@ func TestDefaultHomeDaemonKeepsRetry(t *testing.T) {
 	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
-	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	t.Cleanup(func() { _ = wl.close() })
 

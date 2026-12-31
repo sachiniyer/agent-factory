@@ -43,10 +43,8 @@ import (
 //     "same-site". Same-site is refused deliberately: on this machine it means
 //     another PORT of the same host, which is where agents run untrusted dev servers
 //     (http://localhost:3000 is same-site with http://localhost:8443), and nothing
-//     af serves needs it. af's own *.localhost preview and editor origins never call
-//     the control API at all — they are served by the preview listener and talk only
-//     to their own origin — so whether a browser classifies them as same-site or
-//     cross-site with localhost makes no difference here.
+//     af serves needs it. af's own tab and editor ports never call the control API
+//     at all — they talk only to their own origin.
 //     One request shape is let through: a top-level page load of GET
 //     /v1/tab-open, which that route answers with a static click-through page and
 //     nothing else (isTabOpenPageLoad, #8941).

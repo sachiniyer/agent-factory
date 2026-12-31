@@ -21,7 +21,7 @@ import (
 //
 //   - UNIX SOCKET ONLY. startHTTPServer wraps ONLY the unix listener's handler in
 //     withDebugPprof; the shared mux it hands newWebListeners is the unwrapped one,
-//     so the routes do not exist on the listen_addr / preview_listen_addr listeners
+//     so the routes do not exist on the listen_addr listeners
 //     at all. This is structural, not a peer check: there is no request on the
 //     network listener that could reach a pprof handler, with any token, on any
 //     interface, because no such handler is registered there. The socket's own 0600

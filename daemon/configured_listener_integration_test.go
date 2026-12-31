@@ -12,9 +12,9 @@ import (
 )
 
 // These tests pin the listener-half invariant the live-ApplyConfig rebind broke:
-// after a successful `af config set network.listen_addr` (or preview_listen_addr)
-// that crosses the configured↔unconfigured boundary post-boot, the lifecycle's
-// CONFIGURED half (TCPConfigured/TCPListenAddr and the preview twins) must track
+// after a successful `af config set network.listen_addr` that crosses the
+// configured↔unconfigured boundary post-boot, the lifecycle's CONFIGURED half
+// (TCPConfigured/TCPListenAddr) must track
 // the address the operator just applied, not stay frozen at the boot-time value.
 // `af daemon status` keys its render on TCPConfigured first (commands/daemoncmd.go),
 // and /v1/health serialises the same field, so a stale configured half renders a
@@ -43,7 +43,7 @@ func managerWithWebListeners(t *testing.T, cfg *config.Config) (*Manager, *webLi
 	require.NoError(t, config.SaveConfig(cfg))
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
-	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	failed, err := wl.reconcile(m.Config())
 	require.NoError(t, err)
@@ -64,17 +64,6 @@ func applyListenAddr(t *testing.T, m *Manager, value string) {
 	require.NoError(t, err)
 	require.Empty(t, result.FailedListenerKeys,
 		"a successful live apply must not report the listener key as a failed rebind")
-}
-
-// applyPreviewListenAddr is applyListenAddr for network.preview_listen_addr.
-func applyPreviewListenAddr(t *testing.T, m *Manager, value string) {
-	t.Helper()
-	_, err := config.SetGlobalConfigValue("preview_listen_addr", value)
-	require.NoError(t, err)
-	result, err := m.ApplyConfig()
-	require.NoError(t, err)
-	require.Empty(t, result.FailedListenerKeys,
-		"a successful live apply must not report the preview listener key as a failed rebind")
 }
 
 // TestConfiguredListenerFieldsTrackApplyConfigRebind is the enable direction of
@@ -134,65 +123,6 @@ func TestConfiguredListenerFieldsClearedAfterApplyConfigDisable(t *testing.T) {
 	require.Empty(t, snap.TCPListenAddr,
 		"TCPListenAddr must be cleared when the operator opts out")
 	require.Empty(t, snap.TCPBoundAddr)
-}
-
-// TestPreviewConfiguredFieldsTrackApplyConfigRebind is the preview-listener twin
-// of the enable direction (network.preview_listen_addr, #1856). The configured
-// half is symmetric to the control listener and has the same bug; the same fix
-// re-syncs it on a successful preview rebind. The control listener is not under
-// test: it stays disabled in the boot config AND on disk, so ApplyConfig can
-// never resurrect the shipped 127.0.0.1:8443 default on a shared runner (#6625).
-func TestPreviewConfiguredFieldsTrackApplyConfigRebind(t *testing.T) {
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = ""        // not under test — never the fixed default (#6625)
-	cfg.PreviewListenAddr = "" // disabled by default
-	m, _ := managerWithWebListeners(t, cfg)
-
-	snap := m.lifecycle.snapshot().listeners
-	require.False(t, snap.PreviewConfigured)
-	require.False(t, snap.PreviewBound)
-
-	applyPreviewListenAddr(t, m, "127.0.0.1:0")
-
-	snap = m.lifecycle.snapshot().listeners
-	assert.True(t, snap.PreviewConfigured,
-		"after enabling network.preview_listen_addr via ApplyConfig, PreviewConfigured must be true")
-	require.True(t, snap.PreviewBound)
-	require.Equal(t, "127.0.0.1:0", snap.PreviewListenAddr)
-	require.NotEmpty(t, snap.PreviewBoundAddr)
-	require.False(t, snap.TCPConfigured,
-		"the control listener is not under test — ApplyConfig must not resurrect the fixed 127.0.0.1:8443 default")
-	require.False(t, snap.TCPBound)
-	require.Empty(t, snap.TCPListenAddr)
-}
-
-// TestPreviewConfiguredFieldsClearedAfterApplyConfigDisable is the preview-listener
-// twin of the disable direction. Disabling a configured preview listener must
-// clear the configured half, not leave it frozen at the boot-time value. The
-// control listener is not under test and stays disabled in the boot config AND
-// on disk (#6625).
-func TestPreviewConfiguredFieldsClearedAfterApplyConfigDisable(t *testing.T) {
-	cfg := config.DefaultConfig()
-	cfg.ListenAddr = "" // not under test — never the fixed default (#6625)
-	cfg.PreviewListenAddr = "127.0.0.1:0"
-	m, _ := managerWithWebListeners(t, cfg)
-
-	snap := m.lifecycle.snapshot().listeners
-	require.True(t, snap.PreviewConfigured)
-	require.True(t, snap.PreviewBound)
-
-	applyPreviewListenAddr(t, m, "")
-
-	snap = m.lifecycle.snapshot().listeners
-	assert.False(t, snap.PreviewConfigured,
-		"after disabling network.preview_listen_addr via ApplyConfig, PreviewConfigured must be false")
-	require.False(t, snap.PreviewBound)
-	require.Empty(t, snap.PreviewListenAddr)
-	require.Empty(t, snap.PreviewBoundAddr)
-	require.False(t, snap.TCPConfigured,
-		"the control listener is not under test — ApplyConfig must not resurrect the fixed 127.0.0.1:8443 default")
-	require.False(t, snap.TCPBound)
-	require.Empty(t, snap.TCPListenAddr)
 }
 
 // TestConfiguredFieldsUnchangedAfterUnexpectedListenerDeath pins the SCOPE of the

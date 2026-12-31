@@ -651,7 +651,7 @@ func TestResolveStreamTargetGatesTheWakeOnMutationAdmission(t *testing.T) {
 	inst.SetStatusForTest(session.Ready)
 	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
 	key := daemonInstanceKey(fx.repoID, inst.Title)
-	lifecycle, err := newDaemonLifecycle("txn-test", "", "")
+	lifecycle, err := newDaemonLifecycle("txn-test", "")
 	require.NoError(t, err)
 	lifecycle.markRestoreComplete()
 	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{key: inst}, lifecycle: lifecycle}
