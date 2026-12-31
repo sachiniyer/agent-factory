@@ -212,8 +212,8 @@ func (m *Manager) CreateTab(req CreateTabRequest) (CreateTabResponse, error) {
 	// clobber-safe single-writer direction of #960 — rather than a whole-list
 	// SaveInstances, which would re-serialize the manager's entire view and was
 	// the dual-writer clobber surface PR 4 retires. Mirrors CloseTab.
-	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	data, err := m.persistRow(repoID, instance.ToInstanceData)
+	if err != nil {
 		// Roll back the just-spawned tab so a persist failure does not leave a
 		// live tmux session that vanishes from the tab list on restart. Carry the
 		// new tab's ID into rollback rather than assuming it is still the last slot.
@@ -464,7 +464,13 @@ func (m *Manager) closeTabRequestedBy(req CloseTabRequest, requester string) (st
 		// disk. Best-effort by design: a failed write only leaves a handle whose
 		// retry harmlessly re-kills an absent session, and turning that into a
 		// CloseTab error would report a fully completed close as failed.
-		if err := persistInstanceData(repoID, *committed.Settled); err != nil {
+		// The parent link is read again under the row-write lock, so a kill
+		// that re-pointed it since the commit is not undone (#8914).
+		if _, err := m.persistRow(repoID, func() session.InstanceData {
+			settled := *committed.Settled
+			settled.ParentID = instance.TreeNode().ParentID
+			return settled
+		}); err != nil {
 			m.warn().Printf("CloseTab %q completed, but clearing its tmux cleanup handle failed; the next daemon start will retry the (already finished) teardown: %v", name, err)
 		}
 	}

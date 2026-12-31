@@ -566,8 +566,7 @@ func (m *Manager) captureAgentConversationAttempt(repoID, key string, inst *sess
 	// in CreateSession's lock scope — narrowing it there re-opens this, which is
 	// why it is named here.
 
-	data := inst.ToInstanceData()
-	persistErr := persistInstanceData(repoID, data)
+	_, persistErr := m.persistRow(repoID, inst.ToInstanceData)
 	repoStartLock.Unlock()
 	if persistErr != nil {
 		m.warn().Printf("failed to persist conversation id for %q: %v", inst.Title, persistErr)

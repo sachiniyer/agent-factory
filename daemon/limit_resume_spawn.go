@@ -251,8 +251,7 @@ func (m *Manager) completeLimitResumeSettlement(
 ) error {
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
-	data := instance.ToInstanceData()
-	persistErr := persistInstanceData(repoID, data)
+	data, persistErr := m.persistRow(repoID, instance.ToInstanceData)
 	m.recordSettlementWrite(repoID, key, instance, persistErr)
 	if persistErr == nil {
 		// The later whole-row write also subsumes any earlier failed respawn

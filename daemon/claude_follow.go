@@ -114,8 +114,8 @@ func (m *Manager) followClaudeConversation(req FollowClaudeConversationRequest, 
 	if !recorded {
 		return nil
 	}
-	data := inst.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	data, err := m.persistRow(repoID, inst.ToInstanceData)
+	if err != nil {
 		inst.SetAgentConversation(prev)
 		m.warn().Printf("session %q: its Claude pane reported conversation %s, but the record could not be saved: %v; the hook retries", title, req.ConversationID, err)
 		*resp = session.ClaudeHookResult{Retry: true, Reason: "the record could not be saved"}
