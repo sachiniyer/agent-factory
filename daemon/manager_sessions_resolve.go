@@ -196,9 +196,8 @@ func authoritativeStreamTarget(idOrTitle, repoID string) streamTarget {
 // trackedStreamSession resolves idOrTitle against the ALREADY-RESTORED instance map
 // and nothing else — no disk read, no refresh, no fallback. It is for callers that
 // must not let a lookup miss turn into I/O, because the lookup is reachable by an
-// untrusted peer: /v1/preview-auth's mint guard is a GET that a cross-origin page can
-// drive under the tokenless-loopback default, so a refreshing miss path there is an
-// amplifier rather than a convenience (#2833 review).
+// untrusted peer (a pool port answers anyone who can reach it), so a refreshing miss
+// path there is an amplifier rather than a convenience (#2833 review).
 //
 // Callers that legitimately need a session the daemon has not tracked yet keep using
 // resolveStreamSession; this is deliberately the weaker, cheaper question.

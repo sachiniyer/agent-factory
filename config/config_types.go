@@ -612,36 +612,12 @@ type Config struct {
 	// never be able to open an unauthenticated network port. See
 	// docs/remote-http-auth.md.
 	AllowUnauthenticatedNetwork bool `json:"allow_unauthenticated_network" toml:"allow_unauthenticated_network"`
-	// PreviewListenAddr binds a SECOND plain-HTTP TCP listener — the dedicated
-	// web-tab PREVIEW origin (#1856). It exists so previews can eventually be
-	// served CROSS-ORIGIN to the SPA (listen_addr): a framed dev server on a
-	// different origin cannot reach the SPA's bearer token, which is what lets the
-	// preview sandbox relax and absolute-path assets load. That re-addressing is a
-	// later step; THIS field only opens the port.
-	//
-	// It DEFAULTS to "" (disabled) — the zero value, so an absent key opens no
-	// second port and every existing daemon is byte-identical until an operator
-	// opts in. A host:port value binds the preview listener; it accepts the same
-	// address forms as listen_addr (validateListenAddrValue) and a bind failure is
-	// logged and skipped, never fatal, exactly like listen_addr.
-	//
-	// It is NOT listen_addr and does not serve listen_addr's surface: the preview
-	// origin must never carry the daemon control API (that is the whole security
-	// point — see PreviewListenerExposureNotice). What it serves is one PER-TAB
-	// origin per web tab (http://af<label>.localhost:<port>/), where the tab's dev
-	// server owns the origin root — so absolute-path assets resolve and the browser
-	// isolates one preview from another. *.localhost resolves to the BROWSER's own
-	// loopback, so this is same-machine viewing only; a remote viewer keeps the
-	// same-origin sandboxed preview on listen_addr.
-	//
-	// That makes a NETWORK bind pointless but not harmless, which is why it carries
-	// its own notice. *.localhost binds the browser, not the port: any client that
-	// reaches the address can send `Host: <label>.localhost` itself, and the label
-	// is the only credential this listener checks. Keep it on loopback — see
-	// PreviewListenerExposureNotice (#3045).
-	//
-	// Global-only (daemon network surface), like listen_addr: a cloned repo must
-	// never be able to open a network port. See docs/configuration.md.
+	// PreviewListenAddr is network.preview_listen_addr, RETIRED (#8972): it bound a
+	// second listener that served each VS Code tab on its own *.localhost name, and
+	// VS Code tabs now use network.tab_origin_ports. Nothing reads it. It is kept
+	// for one release so a file that sets it keeps decoding, with a load warning
+	// (warnRetiredPreviewListenAddr); the release after, it moves to
+	// removedConfigKeys.
 	PreviewListenAddr string `json:"preview_listen_addr,omitempty" toml:"preview_listen_addr,omitempty"`
 	// TabOriginPorts is network.tab_origin_ports: the pool of loopback ports
 	// (W5.2, #8816) the daemon gives each session's VS Code editor and each local

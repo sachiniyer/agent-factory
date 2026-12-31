@@ -646,8 +646,8 @@ Three properties are worth knowing before you reach for it, and all three are
 enforced by tests rather than convention:
 
 - **Unix socket only.** The routes are mounted on the control socket's handler
-  and on nothing else. They are not on `network.listen_addr` or
-  `network.preview_listen_addr` — not behind the bearer token, not on loopback,
+  and on nothing else. They are not on `network.listen_addr` — not behind the
+  bearer token, not on loopback,
   not on any interface. The socket's `0600` permissions are the whole
   authentication.
 - **Off by default, and invisibly so.** Without the opt-in the path returns the

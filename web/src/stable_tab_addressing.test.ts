@@ -21,12 +21,10 @@ import type { AppState } from "./ui.js";
 import { type SessionData, TabKind } from "./types.js";
 import { leaves, remapByIdentity, resolveDragTab, tabsRebound } from "./layout.js";
 import {
-  canUsePreviewOrigin,
   iframeIdentity,
   iframeIsProxied,
   isLoopbackWebUrl,
   paneAddressUsesOrdinal,
-  previewOriginSrc,
   webProxyPath,
   webSandbox,
 } from "./tabaddr.js";
@@ -485,38 +483,6 @@ test("a VSCODE pane's proxy path is the bare tab prefix — there is no target t
   );
 });
 
-// --- PREVIEW ORIGIN (#1856 step 3b; VS Code tabs only since #8960) -----------
-
-test("previewOriginSrc: no credential is appended — the origin's hostname IS the credential", () => {
-  const src = previewOriginSrc("http://afedit.localhost:8444");
-  assert.ok(!src.includes("af_webtab_token"), "no daemon bearer may ride a preview-origin URL");
-  assert.ok(!src.includes("af_preview_token"), "the retired query transport must not be revived");
-  assert.ok(!src.includes("token"), src);
-});
-
-test("previewOriginSrc: a trailing slash on the vended origin does not double up", () => {
-  assert.equal(previewOriginSrc("http://afedit.localhost:8444/"), "http://afedit.localhost:8444/");
-});
-
-// canUsePreviewOrigin is THE guard that keeps remote viewing unchanged: a
-// *.localhost name is resolved by the browser to its OWN loopback, so a per-tab
-// origin exists only when the daemon and the browser are the same machine.
-test("canUsePreviewOrigin: a loopback-served SPA may use per-tab origins", () => {
-  for (const hostname of ["localhost", "127.0.0.1", "127.1.2.3", "::1", "[::1]", "LOCALHOST", "localhost."]) {
-    assert.equal(canUsePreviewOrigin({ protocol: "http:", hostname }), true, hostname);
-  }
-});
-
-test("canUsePreviewOrigin: a REMOTE viewer keeps the same-origin sandboxed mirror", () => {
-  for (const hostname of ["box.ts.net", "192.168.1.10", "example.com", "10.0.0.5", "afbox.localhost.evil.com"]) {
-    assert.equal(canUsePreviewOrigin({ protocol: "http:", hostname }), false, hostname);
-  }
-});
-
-test("canUsePreviewOrigin: an https page cannot frame a plain-http per-tab origin", () => {
-  assert.equal(canUsePreviewOrigin({ protocol: "https:", hostname: "localhost" }), false);
-});
-
 // --- the sandbox follows the ORIGIN, never the other way round ---------------
 
 test("webSandbox: a same-origin mirror frame gets NO allow-same-origin", () => {
@@ -553,17 +519,7 @@ test("webSandbox: a vscode frame keeps its own grant regardless of origin", () =
 // history this closes — in origin-scoped browser IndexedDB. On the shared SPA origin
 // every session's editor reads one database, so one session's "Run Recent Command"
 // offers another session's commands. A per-session origin is what partitions it, and
-// the editor must land on that origin's ROOT.
-
-test("previewOriginSrc: a vscode tab (no target) frames the origin root", () => {
-  assert.equal(previewOriginSrc("http://afedit.localhost:8444"), "http://afedit.localhost:8444/");
-});
-
-test("previewOriginSrc: a vscode tab's src carries no path or query to collide with the editor's own", () => {
-  const src = previewOriginSrc("http://afedit.localhost:8444");
-  assert.equal(new URL(src).pathname, "/");
-  assert.equal(new URL(src).search, "", "the editor reads its own query string (?folder=…)");
-});
+// the editor gets a pool port of its own (editor_port_origin.go).
 
 test("webSandbox: a vscode frame on its own origin still gets same-origin — now safely", () => {
   // It always had allow-same-origin (VS Code cannot run under an opaque origin). What

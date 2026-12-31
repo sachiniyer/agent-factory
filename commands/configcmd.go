@@ -142,10 +142,9 @@ Settable keys:
   network.allow_unauthenticated_network  true | false  (default false: explicit opt-in that lets a non-loopback
                              listen_addr bind with the token off — the full control API, DeliverPrompt included,
                              is then served unauthenticated to anyone who can reach the address)
-  network.preview_listen_addr  host:port (a loopback fixed port) for a separate per-session VS Code editor
-                             origin, or "" to disable (default ""). Web tabs use network.tab_origin_ports instead.
-                             Kept apart from network.listen_addr on purpose: it serves editors only, never
-                             the control API. Same address grammar as network.listen_addr.
+  network.preview_listen_addr  retired: no longer does anything (VS Code tabs use network.tab_origin_ports).
+                             Still accepted for one release, with a warning; remove it with
+                             af config unset network.preview_listen_addr.
   network.tab_origin_ports   port pool for per-tab origins, e.g. "9200-9219" or "9200,9205-9207", or "off" (or "")
                              to turn the pool off. Unset means the default pool: 32 loopback ports in 20000-24799, derived from the AF home
                              and offered only to a web UI opened at localhost or 127.0.0.1. Each session's VS Code editor

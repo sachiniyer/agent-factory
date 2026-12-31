@@ -1,11 +1,9 @@
 package daemon
 
 // listener_rebind.go holds the release-then-bind machinery of #5140: the
-// same-port EADDRINUSE gate helpers, the sibling-conflict marker, the
-// single-listener release-and-rollback paths for both managed listeners, and
-// the two-way swap that resolves a mutual sibling block. Everything here runs
-// under wl.mu from reconcile/bindWebLocked/bindPreviewLocked in
-// listener_reload.go.
+// same-port EADDRINUSE gate helpers and the release-and-rollback path for the
+// control listener. Everything here runs under wl.mu from
+// reconcile/bindWebLocked in listener_reload.go.
 
 import (
 	"errors"
@@ -13,7 +11,6 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -94,158 +91,6 @@ func (wl *webListeners) rollbackWebBindLocked(addr string, bindErr error, oldCon
 	log.WarningLog.Printf("network.listen_addr rebind to %q failed after the previous listener was released; restored it on %s", addr, rbInfo.Addr)
 	return fmt.Errorf("apply network.listen_addr %q: %w — daemon still serving on the previous address %q", addr, bindErr, oldConfigAddr)
 }
-
-// rebindPreviewSamePortLocked is rebindWebSamePortLocked for the preview
-// listener: the same-port overlap shape (#5140) takes release-then-bind with a
-// rollback re-bind of the previous resolved address, because a listener rule
-// that holds on one of the pair and not the other is how this file got its
-// scars (#3012). Caller holds wl.mu.
-func (wl *webListeners) rebindPreviewSamePortLocked(addr string, notice string) error {
-	oldConfigAddr := wl.previewConfigAddr
-	oldBoundAddr := wl.previewBoundAddr
-	wl.previewHandle.retire()
-	wl.previewHandle = nil
-	// Same stale-bound window as the control listener: the socket stopped
-	// accepting at retire(), so the bound half clears before the gap bind and
-	// adoption or rollback restores it.
-	wl.previewBoundAddr = ""
-	if wl.manager.lifecycle != nil {
-		wl.manager.lifecycle.clearPreviewBound()
-	}
-	handle, info, err := wl.previewBind(addr)
-	if err != nil {
-		return wl.rollbackPreviewBindLocked(addr, err, oldConfigAddr, oldBoundAddr)
-	}
-	wl.adoptPreviewListenerLocked(addr, handle, info)
-	// Same rule as the control listener: a respelling that resolved to the
-	// identical endpoint did not move anything, so no banner.
-	if info.Addr != oldBoundAddr {
-		announcePreviewListenerLocked(info.Addr, notice)
-	}
-	return nil
-}
-
-// swapWebPreviewLocked resolves the two-way sibling block: the control
-// listener's request overlaps the preview listener's bound address AND the
-// preview request overlaps the control bound address — the swap
-// (A:P → B:P while B:P → A:P) a single release can never free. BOTH listeners
-// are retired, then each is bound in turn; a bind that still fails rolls that
-// listener back to the bound address it just left, so a contested swap defers
-// with both listeners restored rather than dropping one.
-//
-// Bound state clears with the release on both sides — nothing is accepting
-// there anymore, and a stale bound string would read as a phantom sibling
-// blocker to the binds that follow. Configured state and credentials stay: a
-// rollback to exactly these addresses may still be coming. The control
-// listener binds FIRST: when a third party holds the target it rolls back
-// before the preview step runs, so the preview lands on its old address only
-// to find it re-taken and restores too — the whole pair survives the
-// squatter instead of the preview inheriting the control listener's home.
-// Caller holds wl.mu.
-func (wl *webListeners) swapWebPreviewLocked(newCfg *config.Config) (webErr, previewErr error) {
-	oldWebConfigAddr, oldWebBoundAddr := wl.webConfigAddr, wl.webBoundAddr
-	oldPreviewConfigAddr, oldPreviewBoundAddr := wl.previewConfigAddr, wl.previewBoundAddr
-	if wl.webHandle != nil {
-		wl.webHandle.retire()
-		wl.webHandle = nil
-	}
-	wl.webBoundAddr = ""
-	if wl.previewHandle != nil {
-		wl.previewHandle.retire()
-		wl.previewHandle = nil
-	}
-	wl.previewBoundAddr = ""
-	if wl.manager.lifecycle != nil {
-		wl.manager.lifecycle.clearTCPBound()
-		wl.manager.lifecycle.clearPreviewBound()
-	}
-	// The post-release binds run as RAW binds, not bindWebLocked: both bound
-	// addresses are cleared, so the gate inside has nothing to compare, and the
-	// announce must be deferred until the swap commits — announcing the control
-	// move now would revoke every sandbox credential for a pair-restore that
-	// leaves the daemon back on the same endpoint.
-	webHandle, webInfo, werr := wl.webBind(newCfg.ListenAddr)
-	if werr != nil {
-		webErr = fmt.Errorf("apply network.listen_addr %q: %w", newCfg.ListenAddr, werr)
-		if oldWebBoundAddr != "" {
-			webErr = wl.rollbackWebBindLocked(newCfg.ListenAddr, webErr, oldWebConfigAddr, oldWebBoundAddr)
-		}
-	} else {
-		wl.adoptWebListenerLocked(newCfg.ListenAddr, webHandle, webInfo)
-	}
-	previewHandle, previewInfo, perr := wl.previewBind(newCfg.PreviewListenAddr)
-	if perr != nil {
-		previewErr = fmt.Errorf("apply network.preview_listen_addr %q: %w", newCfg.PreviewListenAddr, perr)
-		if oldPreviewBoundAddr != "" {
-			// A successful control bind may now hold the preview listener's old
-			// home — that is the swap. Release it BEFORE preview's rollback so
-			// the pair restores together, then put the control side back too: a
-			// swap whose second half cannot land must not strand the preview
-			// listener.
-			controlMoved := wl.webBoundAddr != "" && wl.webBoundAddr != oldWebBoundAddr
-			if controlMoved {
-				wl.webHandle.retire()
-				wl.webHandle = nil
-				wl.webBoundAddr = ""
-				if wl.manager.lifecycle != nil {
-					wl.manager.lifecycle.clearTCPBound()
-				}
-			}
-			previewErr = wl.rollbackPreviewBindLocked(newCfg.PreviewListenAddr, previewErr, oldPreviewConfigAddr, oldPreviewBoundAddr)
-			if controlMoved {
-				webErr = wl.rollbackWebBindLocked(newCfg.ListenAddr, fmt.Errorf(
-					"the swap's preview half could not bind %q and its move was undone to restore the pair", newCfg.PreviewListenAddr),
-					oldWebConfigAddr, oldWebBoundAddr)
-			}
-		}
-	} else {
-		wl.adoptPreviewListenerLocked(newCfg.PreviewListenAddr, previewHandle, previewInfo)
-	}
-	// Announce only the halves that committed AND actually moved: the banners
-	// and the sandbox-credential revoke belong to a real endpoint change, and a
-	// restored side never left home.
-	if webErr == nil && webInfo.Addr != oldWebBoundAddr {
-		cfg := wl.manager.Config()
-		policy, notice := wl.probationBannerLocked(webListenerPolicy(cfg), config.ListenerExposureNotice(cfg))
-		wl.announceWebListenerLocked(newCfg.ListenAddr, webInfo, policy, notice)
-	}
-	if previewErr == nil && previewInfo.Addr != oldPreviewBoundAddr {
-		announcePreviewListenerLocked(previewInfo.Addr, config.PreviewListenerExposureNotice(wl.manager.Config()))
-	}
-	return webErr, previewErr
-}
-
-// rollbackPreviewBindLocked is rollbackWebBindLocked for the preview listener:
-// re-bind the address it was serving on before the post-release bind failed —
-// adopted without announcing on success, bound and configured state cleared
-// synchronously when even the rollback fails. Caller holds wl.mu.
-func (wl *webListeners) rollbackPreviewBindLocked(addr string, bindErr error, oldConfigAddr, oldBoundAddr string) error {
-	rollback, rbInfo, rbErr := wl.previewBind(oldBoundAddr)
-	if rbErr != nil {
-		if wl.manager.lifecycle != nil {
-			wl.manager.lifecycle.setPreviewConfigured(addr)
-			wl.manager.lifecycle.clearPreviewBound()
-		}
-		wl.previewConfigAddr = ""
-		wl.previewBoundAddr = ""
-		wl.previewGen++
-		return fmt.Errorf("apply network.preview_listen_addr %q: %w — and the rollback re-bind of the previous address %q also failed: %v — the daemon has no preview listener", addr, bindErr, oldBoundAddr, rbErr)
-	}
-	wl.adoptPreviewListenerLocked(oldConfigAddr, rollback, rbInfo)
-	log.WarningLog.Printf("network.preview_listen_addr rebind to %q failed after the previous listener was released; restored it on %s", addr, rbInfo.Addr)
-	return fmt.Errorf("apply network.preview_listen_addr %q: %w — daemon still serving preview on the previous address %q", addr, bindErr, oldConfigAddr)
-}
-
-// siblingBlockedError marks a same-port EADDRINUSE the release gate declined
-// because the OTHER managed listener's bound address also overlaps the request:
-// releasing could never have made the retry succeed. It is still the plain
-// bind error to any reader — the marker only lets reconcile retry the bind once
-// after the sibling's own step has run, since a single apply that moves or
-// tears down the sibling frees the blocker.
-type siblingBlockedError struct{ err error }
-
-func (e siblingBlockedError) Error() string { return e.err.Error() }
-func (e siblingBlockedError) Unwrap() error { return e.err }
 
 // listenErrAddr determines the endpoint a failed bind was reaching for, for the
 // overlap gate. A LITERAL host — empty, an IP, or a zoned IP — resolves
@@ -359,37 +204,6 @@ func requestIPFamilies(ip net.IP) (v4, v6 bool) {
 	default:
 		return false, true
 	}
-}
-
-// listenRequestsCoexist reports whether two ATTEMPTED bind endpoints could be
-// held simultaneously — the preflight a two-way swap needs: a mutual sibling
-// block is a realizable exchange only when the requests do not overlap each
-// other. The endpoints come from listenErrAddr — the same DNS answer the
-// failed binds reached for, not a fresh lookup that could return a different
-// (round-robin) address than the one that produced the siblingBlockedError.
-// Both sides get requestIPFamilies semantics (a requested wildcard is a
-// dual-stack bind) on equal ports, with the same zone rule boundListenerBlocks
-// applies. A nil endpoint answers false: an unverifiable request is no reason
-// to retire both listeners.
-func listenRequestsCoexist(ra, rb *net.TCPAddr) bool {
-	if ra == nil || rb == nil {
-		return false
-	}
-	if ra.Port != rb.Port {
-		return true
-	}
-	if ra.Zone != "" && rb.Zone != "" && ra.Zone != rb.Zone {
-		return true
-	}
-	a4, a6 := requestIPFamilies(ra.IP)
-	b4, b6 := requestIPFamilies(rb.IP)
-	if !((a4 && b4) || (a6 && b6)) {
-		return true
-	}
-	if ra.IP == nil || ra.IP.IsUnspecified() || rb.IP == nil || rb.IP.IsUnspecified() {
-		return false
-	}
-	return !ra.IP.Equal(rb.IP)
 }
 
 // listenIPFamilies reports the address families a socket already BOUND on ip

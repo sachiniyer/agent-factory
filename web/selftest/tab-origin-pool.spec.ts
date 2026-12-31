@@ -512,8 +512,7 @@ test("#8816: an editor still loads after a preview tosses cookies at it", async 
   setPool(range);
   try {
     const sid = await openSession(page);
-    // A same-machine viewer's editor stays on the preview listener in the web UI,
-    // so ask for its pool port the way a remote viewer's web UI does.
+    // Ask for the editor's pool port the way the web UI does.
     const mint = async (): Promise<{ origin: string; bootstrap_url: string }> => {
       const env = await page.evaluate(async (id) => {
         const r = await fetch(`/v1/editor-origin?session=${encodeURIComponent(id)}`, {

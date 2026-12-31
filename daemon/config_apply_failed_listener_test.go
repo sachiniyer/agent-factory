@@ -25,7 +25,7 @@ func TestWithoutKeys_DropsFailedListenerKeysFromApplied(t *testing.T) {
 }
 
 func TestWithoutKeys_NoFailuresLeavesAppliedIntact(t *testing.T) {
-	applied := []string{"network.listen_addr", "network.preview_listen_addr"}
+	applied := []string{"network.listen_addr", "network.require_token"}
 	assert.Equal(t, applied, withoutKeys(applied, nil),
 		"a successful reconcile must not disturb the applied set")
 }

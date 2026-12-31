@@ -10,8 +10,6 @@
 // paths resolve. Where the pool is off, full or not reachable, the pane stays on
 // the shared mirror, and a notice names the next step.
 
-import { previewOriginSrc } from "./tabaddr.js";
-
 /** The daemon's response envelope, as far as this chunk reads it. Local rather
  *  than imported, so the chunk does not pull api.ts in. */
 interface Envelope<T> {
@@ -25,7 +23,7 @@ export interface PortOriginResult {
    *  to stay on the mirror. */
   src: string;
   /** What "Open" should hand the user instead of its own link, or "": an
-   *  editor's port origin, or its *.localhost origin. A web tab's Open link
+   *  editor's port origin. A web tab's Open link
    *  already leads to its port (GET /v1/tab-open, #8941). */
   open: string;
   /** A notice for the pane, or null. */
@@ -96,7 +94,7 @@ export function blockedNotice(pool: string): TabNotice {
   if (pool.trim() === "") {
     return {
       kind: "blocked",
-      text: "This page's own requests to its server are being refused: on the shared address it has no origin of its own. Give each tab its own address, then reload. network.preview_listen_addr no longer serves web tabs.",
+      text: "This page's own requests to its server are being refused: on the shared address it has no origin of its own. Give each tab its own address, then reload.",
       commands: [`af config set network.tab_origin_ports ${SUGGESTED_POOL}`, serveCommand(SUGGESTED_POOL)],
     };
   }
@@ -237,99 +235,20 @@ export function showNotice(slot: HTMLElement, notice: TabNotice | null, tabId: s
   slot.hidden = false;
 }
 
-// --- the preview listener's *.localhost origins (#1856), VS Code tabs only since
-// #8960, kept out of the shell so the shell bundle stays within its budget (#8816) --
-
-/**
- * Asks the daemon for a VS Code tab's own PREVIEW ORIGIN (#2743), or "" when there
- * is none.
- *
- * It is `http://af<label>.localhost:<preview_port>`, where the session's editor owns
- * the origin ROOT, so its browser state is its own. The origin IS the credential:
- * its host label is an unguessable per-session HMAC the preview listener verifies,
- * so this endpoint, behind the daemon bearer on the CONTROL origin, is the only way
- * to obtain one.
- *
- * "" is the everyday answer, not an error: `preview_listen_addr` is empty by default,
- * and a web tab never gets one (#8960). A transport/auth failure returns "" too —
- * this is an ENHANCEMENT path, so a failure here must never cost the user the tab.
- */
-export async function fetchPreviewOrigin(sessionId: string, tabId: string, token: string): Promise<string> {
-  const url = `/v1/preview-auth?session=${encodeURIComponent(sessionId)}&tab=${encodeURIComponent(tabId)}`;
-  const headers: Record<string, string> = {};
-  if (token !== "") {
-    headers.Authorization = `Bearer ${token}`;
-  }
-  try {
-    const resp = await fetch(url, { method: "GET", headers, cache: "no-store" });
-    if (!resp.ok) {
-      return "";
-    }
-    const env = (await resp.json()) as Envelope<{ origin?: string }>;
-    if (env?.error != null) {
-      return "";
-    }
-    return env?.data?.origin ?? "";
-  } catch {
-    return "";
-  }
-}
-
-/** The reserved hostname the daemon answers on the preview port with a tiny page
- *  that posts back to its parent. Mirrors daemon/preview_origin.go
- *  previewProbeLabel/previewProbeMessage. */
-const PREVIEW_PROBE_HOST = "afprobe.localhost";
-export const PREVIEW_PROBE_MESSAGE = "af-preview-origin-ok";
 export const EDITOR_PROBE_MESSAGE = "af-editor-origin-ok";
 const EDITOR_PROBE_PATH = "/_af/editor-probe";
 
 /** How long to wait for the probe frame to report. */
 const PREVIEW_PROBE_MS = 2500;
 
-/** Memoized per preview PORT, not per tab: reachability is a property of the port
- *  and the browser, identical for every tab on it, so one probe answers for the
- *  whole page. Keyed on the port so a `preview_listen_addr` change (applied live,
- *  #2480) is re-probed rather than inheriting the old answer. */
+/** Memoized per origin, not per tab: reachability is a property of the port and
+ *  the browser, identical for every load of it, so one probe answers for the whole
+ *  page. */
 const previewReachable = new Map<string, Promise<boolean>>();
 
-/** Whether THIS BROWSER can actually reach the preview port behind `origin`
- *  (#1856 step 3b) — the only question that decides whether a per-tab origin is
- *  usable, and one no server-side signal can answer.
- *
- *  The daemon cannot distinguish a same-machine browser from one at the far end of
- *  `ssh -L 8443:127.0.0.1:8443 remote`: both arrive on loopback and both see a
- *  loopback `location`, yet only the first can reach the preview port (the tunnel
- *  usually forwards 8443 alone). Guessing costs the user a working preview. The
- *  same probe covers Safari, which does not resolve *.localhost at all, without
- *  sniffing a user agent — and it correctly says YES when someone HAS forwarded the
- *  preview port too.
- *
- *  It is a FRAMED probe rather than a fetch because the SPA's CSP is
- *  `default-src 'self'`: every fetch/XHR/WebSocket to another origin is blocked,
- *  while `frame-src ... http:` is already permissive for web tabs. The frame is
- *  sandboxed to scripts only (an opaque origin, no same-origin grant), the daemon's
- *  page posts one fixed secret-free string, and the message is accepted only from
- *  the exact frame this created — so nothing else on the page can forge a yes.
- *
- *  Fails CLOSED: any timeout, error, or unexpected sender leaves the pane on the
- *  same-origin mirror, which needs no extra origin.
- *
- *  `fresh` is the user-initiated ↻ / Retry path (threaded from `load(true)` the same
- *  way it nulls `previewSrcOnce`): it bypasses the cache and re-probes this port. See
- *  the cache note below for why a cached `true` cannot be trusted across that gesture. */
-export function previewOriginReachable(origin: string, fresh = false): Promise<boolean> {
-  let port: string;
-  try {
-    port = new URL(origin).port;
-  } catch {
-    return Promise.resolve(false);
-  }
-  return framedReachable(port, `http://${PREVIEW_PROBE_HOST}:${port}/`, PREVIEW_PROBE_MESSAGE, fresh);
-}
-
-/** Whether THIS BROWSER can reach a W5.2 editor-port origin (#6002). Same framed
- *  probe and fail-closed contract as `previewOriginReachable`, against the editor
- *  listener's own probe page; keyed on the full origin (scheme+host+port), since
+/** Whether THIS BROWSER can reach a W5.2 editor-port origin (#6002). The daemon
+ *  cannot tell (the port may not be forwarded or exposed), so the client frames the
+ *  port's own probe page; it fails CLOSED, keeping the mirror; keyed on the full origin (scheme+host+port), since
  *  that listener sits on the front-door host and may be https. */
 export function editorOriginReachable(origin: string, fresh = false): Promise<boolean> {
   let key: string;
@@ -357,8 +276,8 @@ function framedReachable(port: string, probeSrc: string, probeMessage: string, f
   // A cached false is sticky in the worst way: the everyday causes are transient —
   // the operator has not forwarded the port yet, the listener is mid-rebind, the
   // hidden frame timed out once under load — and every one of them resolves without
-  // the page reloading. Retry already clears the per-pane origin and re-fetches
-  // /v1/preview-auth, so a remembered "unreachable" would silently pin the pane to
+  // the page reloading. Retry already clears the per-pane origin and re-asks for
+  // it, so a remembered "unreachable" would silently pin the pane to
   // the mirror until a full SPA reload, which is the one thing the user has no reason
   // to think of doing.
   // Keyed on the PORT, so a listener that moved is a different key and gets its own
@@ -409,22 +328,10 @@ export interface OwnOrigin extends PortOriginResult {
   bootstrap: boolean;
 }
 
-/** Which origin of its own a proxied tab gets. An editor: the preview listener's
- *  *.localhost one when this browser is on the daemon's machine and can reach it.
- *  Otherwise, and always for a web tab (#8960): a port of network.tab_origin_ports,
- *  or of the default pool (#8944). src "" keeps the mirror. */
-export async function ownOrigin(o: Omit<PortOriginOptions, "reachable"> & { sameMachine: boolean }): Promise<OwnOrigin> {
-  if (o.sameMachine && o.isEditor) {
-    const origin = await fetchPreviewOrigin(o.sessionId, o.tabId, o.token);
-    // The daemon says a per-tab origin EXISTS; only the browser can say whether it
-    // is REACHABLE from here. Under `ssh -L 8443:127.0.0.1:8443 remote` this page's
-    // location is loopback while the preview port is on the far end and
-    // unforwarded, and Safari does not resolve *.localhost at all.
-    if (origin !== "" && (await previewOriginReachable(origin, o.fresh))) {
-      const src = previewOriginSrc(origin);
-      return { src, open: src, notice: null, bootstrap: false };
-    }
-  }
+/** Which origin of its own a proxied tab gets, editor or web tab alike (#8972): a
+ *  port of network.tab_origin_ports, or of the default pool (#8944). src "" keeps
+ *  the mirror. */
+export async function ownOrigin(o: Omit<PortOriginOptions, "reachable">): Promise<OwnOrigin> {
   const r = await portOrigin(o);
   return { ...r, bootstrap: r.src !== "" };
 }

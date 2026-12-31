@@ -167,7 +167,7 @@ type SetConfigValueResponse struct {
 	// return its normal warning set. The web form renders this complete set.
 	Warnings []string `json:"warnings,omitempty"`
 	// ListenerAddr is where the daemon is ACCEPTING right now for a listener key
-	// (network.listen_addr / network.preview_listen_addr) — "" for every other key,
+	// (network.listen_addr) — "" for every other key,
 	// and for a listener that is not bound. It exists because moving a listener is
 	// the one config write that can cost the caller the connection it is talking
 	// over (#3722): the reply has to name the address the operator must re-target
@@ -218,7 +218,7 @@ type ApplyConfigResponse struct {
 	// failure so a pre-#3231 `af config set` (which applies via the ApplyConfig poke)
 	// can print them.
 	Warnings []string `json:"warnings,omitempty"`
-	// FailedListenerKeys names the socket keys (listen_addr / preview_listen_addr)
+	// FailedListenerKeys names the socket keys (listen_addr)
 	// whose live rebind failed, so the CLI can report THAT key's change as deferred
 	// rather than falsely applied.
 	FailedListenerKeys []string `json:"failed_listener_keys,omitempty"`

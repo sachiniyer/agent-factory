@@ -161,11 +161,10 @@ func startHTTPServer(manager *Manager, scheduler *taskScheduler, watchers *watch
 		}
 	}()
 
-	// The restartable web + preview TCP listeners (#2480 PR2). ONE bind path: this
-	// initial bind and ApplyConfig's later listen_addr / preview_listen_addr
-	// rebinds both go through webListeners, so a rebind cannot drift from the
-	// startup bind. Each is ON BY DEFAULT / opt-in exactly as before — an empty
-	// listen_addr (or preview_listen_addr) binds nothing — and each honors the same
+	// The restartable web TCP listener (#2480 PR2). ONE bind path: this initial
+	// bind and ApplyConfig's later listen_addr rebinds both go through
+	// webListeners, so a rebind cannot drift from the startup bind. It is ON BY
+	// DEFAULT — an empty listen_addr binds nothing — and honors the
 	// non-fatal discipline: a bind failure is logged, never fatal, because the unix
 	// socket and control plane every local client depends on must not regress
 	// because a web port could not open. The auth/CORS keys apply live per request
@@ -173,7 +172,7 @@ func startHTTPServer(manager *Manager, scheduler *taskScheduler, watchers *watch
 	// REFUSED since #5137 — reconcile declines the socket and logs the reason at
 	// ERROR — unless network.allow_unauthenticated_network opts in, in which case
 	// bindWebLocked's banner reports the exposure it is serving.
-	wl := newWebListeners(manager, mux, newPreviewMux(cs))
+	wl := newWebListeners(manager, mux)
 	manager.webListeners = wl
 	// Reconcile against the LIVE config, not the frozen boot cfg: the unix
 	// control socket admits config writes during warm-up before webListeners
@@ -293,11 +292,6 @@ func newHTTPMux(cs *controlServer) *http.ServeMux {
 	// ListAccounts, RegisterAccount) and live in the catalog with everything else.
 	mux.HandleFunc("GET /v1/account-login/stream", cs.accountLoginStreamHandler)
 
-	// The web-tab preview credential (#1856 step 2): an authenticated control-plane
-	// client fetches the preview origin's ephemeral token here, then delivers it to
-	// the preview iframe (step 3). Internal, not an `af api` RPC — like the stream
-	// routes it registers directly rather than through the httpRoutes catalog.
-	mux.HandleFunc("GET /v1/preview-auth", cs.previewAuthHandler)
 	// W5.2: the operator-token-authenticated mint of a session's editor-origin
 	// bootstrap URL for remote viewers. POST, not GET: it allocates.
 	mux.HandleFunc("POST /v1/editor-origin", cs.editorOriginHandler)

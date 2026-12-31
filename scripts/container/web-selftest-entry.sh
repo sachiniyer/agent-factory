@@ -126,13 +126,10 @@ VITE_MARKER=AF_VITE_OK
 # not: an absolute path escapes the tab prefix and cannot be attributed back to a
 # tab (#1811), so it has to 404 rather than be answered with the SPA shell.
 VITE_ABS_TITLE=AF_ABS_ASSET_EXECUTED
-# The PER-TAB preview origin port (#1856 step 3b). It is deliberately NOT written
-# into config.json: preview_listen_addr is off by default, and leaving it off is
-# what keeps every test above covering the same-origin /v1/webtab/ mirror — the path
-# a REMOTE viewer keeps using, and the one that must not regress. The one test that
-# needs per-tab origins turns the key on through `af config set` (which rebinds the
-# listener live, #2480) and turns it back off when it is done.
-PREVIEW_PORT=8893
+# The pool web-driver.spec.ts's #2743 editor-partition test turns on for its two
+# sessions' editors and back off when it is done. Apart from the pools below, so
+# no web tab has ever used these ports (an editor never takes one that has).
+EDITOR_POOL_PORTS=8918-8921
 # The per-tab port pool (#8816, network.tab_origin_ports). Unset, a daemon uses a
 # loopback pool of its own (#8944), so the config below sets it "off": that keeps
 # every other test on the mirror, and tab-origin-pool.spec.ts and
@@ -1027,10 +1024,6 @@ done
 "$BIN" sessions tab-create --repo "$MOCK" "$SESSION_DEAD" --kind web --port "$DEAD_PORT" --name deadport >/dev/null
 # Fail loudly HERE if the port is somehow live: the whole fixture is the ABSENCE of
 # a server, and a regression would otherwise read as a confusing Playwright miss.
-if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$PREVIEW_PORT/"; then
-    echo "FATAL: something is listening on $PREVIEW_PORT; the per-tab preview origin needs it free (#1856)" >&2
-    exit 1
-fi
 if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$DEAD_PORT/"; then
     echo "FATAL: something is listening on $DEAD_PORT; the dead-dev-server fixture needs it free (#1813)" >&2
     exit 1
@@ -1179,7 +1172,7 @@ export AF_WEB_DEAD_PORT="$DEAD_PORT"
 export AF_VITE_MARKER="$VITE_MARKER"
 export AF_VITE_ABS_TITLE="$VITE_ABS_TITLE"
 export AF_WEBTAB_NOURL_NAME="$NOURL_TAB"
-export AF_WEB_PREVIEW_PORT="$PREVIEW_PORT"
+export AF_EDITOR_POOL_PORTS="$EDITOR_POOL_PORTS"
 export AF_POOL_PORTS="$POOL_PORTS"
 export AF_LOOPBACK_POOL_PORTS="$LOOPBACK_POOL_PORTS"
 export AF_POOL_APP_PORT="$POOL_APP_PORT"

@@ -15,8 +15,8 @@ import (
 )
 
 // The save-surface notice must never contradict the warning printed beside it
-// (#3397, the #3233–#3237 outcome-truthfulness family). A network.listen_addr /
-// network.preview_listen_addr change is applied by REBINDING the socket, and
+// (#3397, the #3233–#3237 outcome-truthfulness family). A network.listen_addr
+// change is applied by REBINDING the socket, and
 // bind-new-before-close leaves the OLD listener serving when that bind fails. So
 // "the running daemon is using the new value now" is false in exactly the case the
 // daemon is loudest about: stdout claimed applied while stderr said the daemon was
@@ -68,7 +68,7 @@ func rebindNoticeFixture(t *testing.T, tomlBody string, failNextRebind bool) *co
 	require.NoError(t, err)
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
-	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	failed, err := wl.reconcile(m.Config())
 	require.NoError(t, err)
@@ -161,43 +161,6 @@ func TestServerUnsetReportsDeferredWhenListenerRebindFails(t *testing.T) {
 	require.NotEmpty(t, resp.Warnings, "a failed rebind must warn — the notice is what must agree with the warning")
 	requireDeferredNotice(t, resp.RestartNotice, "network.listen_addr")
 	require.Equal(t, config.ApplyStatusDeferred, resp.ApplyOutcome)
-}
-
-// TestServerSetPreviewListenAddrReportsDeferredWhenRebindFails covers the OTHER
-// socket key, so a fix that reached only one spelling would be caught. It goes
-// through set rather than unset for the reason the next test explains. GREEN on
-// master, like the other set surfaces.
-func TestServerSetPreviewListenAddrReportsDeferredWhenRebindFails(t *testing.T) {
-	server := rebindNoticeFixture(t,
-		"[network]\nlisten_addr = '127.0.0.1:0'\npreview_listen_addr = '127.0.0.1:0'\n", true)
-
-	var resp SetConfigValueResponse
-	require.NoError(t, server.SetConfigValue(
-		SetConfigValueRequest{Key: "network.preview_listen_addr", Value: "127.0.0.1:9"}, &resp))
-	requireDeferredNotice(t, resp.RestartNotice, "network.preview_listen_addr")
-	require.Equal(t, config.ApplyStatusDeferred, resp.ApplyOutcome)
-}
-
-// TestServerUnsetPreviewListenAddrReportsAppliedBecauseTeardownCannotFail is the
-// sharpest form of the over-correction guard, and the reason the test above uses set.
-//
-// network.preview_listen_addr defaults to "" (disabled), so unsetting it does not
-// REBIND the preview listener — it TEARS IT DOWN, and bindPreviewLocked("") returns
-// nil unconditionally. The honest answer is therefore that the change did take
-// effect, and it stays that way here even though this fixture has forced every bind
-// to fail: a teardown never reaches the listener factory. A fix that keyed the
-// deferred notice off "this is a socket key and something is failing" rather than
-// off FailedListenerKeys would report deferred here and be wrong.
-func TestServerUnsetPreviewListenAddrReportsAppliedBecauseTeardownCannotFail(t *testing.T) {
-	server := rebindNoticeFixture(t,
-		"[network]\nlisten_addr = '127.0.0.1:0'\npreview_listen_addr = '127.0.0.1:0'\n", true)
-
-	var resp UnsetConfigValueResponse
-	require.NoError(t, server.UnsetConfigValue(UnsetConfigValueRequest{Key: "network.preview_listen_addr"}, &resp))
-	require.True(t, resp.Result.Removed)
-	require.Empty(t, resp.Warnings, "tearing the preview listener down cannot fail, so nothing to warn about")
-	require.Contains(t, resp.RestartNotice, "using the new value now",
-		"disabling the preview listener SUCCEEDS — a teardown is not a bind, so this must not report deferred")
 }
 
 // --- Surface 2: client fallback unset. RED on unmodified master. ---

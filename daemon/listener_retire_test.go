@@ -144,7 +144,6 @@ func hangingControlListener(t *testing.T) (m *Manager, wl *webListeners, addr st
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	cfg := config.DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
 
@@ -162,7 +161,7 @@ func hangingControlListener(t *testing.T) (m *Manager, wl *webListeners, addr st
 		_, _ = io.WriteString(w, "drained")
 	})
 
-	wl = newWebListeners(m, mux, newPreviewMux(&controlServer{manager: m}))
+	wl = newWebListeners(m, mux)
 	m.webListeners = wl
 	failed, err := wl.reconcile(m.Config())
 	require.NoError(t, err)
@@ -234,63 +233,40 @@ func TestRetiredListenerDrainsAnInFlightRequest(t *testing.T) {
 // the identical connection survives at 300ms of age and is cut at 6.3s. On a
 // macOS runner where this package takes 487s, the dial-to-rebind gap crossed
 // five seconds and the test failed for a reason that was not the code.
-//
-// Both listeners are covered because both take the same retirement. Only the
-// control one can sever its own reply today — preview_listen_addr rebinds a
-// DIFFERENT listener from the one the write arrives on — but a listener-lifetime
-// rule that holds for one of a pair and not the other is how this file earned its
-// scars (#3012): the exception is what the next change reasons from.
 func TestRebindRetiresTheOldListenerRatherThanClosingIt(t *testing.T) {
-	for _, kind := range []string{"control", "preview"} {
-		t.Run(kind, func(t *testing.T) {
-			t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-			cfg := config.DefaultConfig()
-			cfg.ListenAddr = ""
-			cfg.PreviewListenAddr = ""
-			if kind == "control" {
-				cfg.ListenAddr = "127.0.0.1:0"
-			} else {
-				cfg.PreviewListenAddr = "127.0.0.1:0"
-			}
-			m, err := NewManager(cfg)
-			require.NoError(t, err)
-			cs := &controlServer{manager: m}
-			wl := newWebListeners(m, newHTTPMux(cs), newPreviewMux(cs))
-			m.webListeners = wl
-			failed, err := wl.reconcile(m.Config())
-			require.NoError(t, err)
-			require.Empty(t, failed)
-			t.Cleanup(func() { _ = wl.close() })
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	cfg := config.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	m, err := NewManager(cfg)
+	require.NoError(t, err)
+	cs := &controlServer{manager: m}
+	wl := newWebListeners(m, newHTTPMux(cs))
+	m.webListeners = wl
+	failed, err := wl.reconcile(m.Config())
+	require.NoError(t, err)
+	require.Empty(t, failed)
+	t.Cleanup(func() { _ = wl.close() })
 
-			handleOf := func() *tcpListenerHandle {
-				wl.mu.Lock()
-				defer wl.mu.Unlock()
-				if kind == "control" {
-					return wl.webHandle
-				}
-				return wl.previewHandle
-			}
-			old := handleOf()
-			require.NotNil(t, old)
-			require.False(t, old.retired.Load(), "a live listener has not been retired")
-
-			next := *m.Config()
-			if kind == "control" {
-				next.ListenAddr = heldLoopbackAddr(t, wl)
-			} else {
-				next.PreviewListenAddr = heldLoopbackAddr(t, wl)
-			}
-			m.storeLivePosture(&next)
-			failed, err = wl.reconcile(&next)
-			require.NoError(t, err)
-			require.Empty(t, failed)
-
-			require.True(t, old.retired.Load(),
-				"the superseded %s listener must be RETIRED — a close cuts the reply that asked for the rebind", kind)
-			require.NotSame(t, old, handleOf(), "the rebind must install a new handle")
-			require.False(t, handleOf().retired.Load(), "the listener now serving must not be retired")
-		})
+	handleOf := func() *tcpListenerHandle {
+		wl.mu.Lock()
+		defer wl.mu.Unlock()
+		return wl.webHandle
 	}
+	old := handleOf()
+	require.NotNil(t, old)
+	require.False(t, old.retired.Load(), "a live listener has not been retired")
+
+	next := *m.Config()
+	next.ListenAddr = heldLoopbackAddr(t, wl)
+	m.storeLivePosture(&next)
+	failed, err = wl.reconcile(&next)
+	require.NoError(t, err)
+	require.Empty(t, failed)
+
+	require.True(t, old.retired.Load(),
+		"the superseded listener must be RETIRED — a close cuts the reply that asked for the rebind")
+	require.NotSame(t, old, handleOf(), "the rebind must install a new handle")
+	require.False(t, handleOf().retired.Load(), "the listener now serving must not be retired")
 }
 
 // TestDisablingAListenerRetiresIt: the ""-opt-out is a config write like any
@@ -300,11 +276,10 @@ func TestDisablingAListenerRetiresIt(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	cfg := config.DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
 	cs := &controlServer{manager: m}
-	wl := newWebListeners(m, newHTTPMux(cs), newPreviewMux(cs))
+	wl := newWebListeners(m, newHTTPMux(cs))
 	m.webListeners = wl
 	failed, err := wl.reconcile(m.Config())
 	require.NoError(t, err)
@@ -341,11 +316,10 @@ func TestControlDrainWindowListenerIsClosedAfterControlReturns(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	cfg := config.DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
 	cs := &controlServer{manager: m}
-	wl := newWebListeners(m, newHTTPMux(cs), newPreviewMux(cs))
+	wl := newWebListeners(m, newHTTPMux(cs))
 	m.webListeners = wl
 	failed, err := wl.reconcile(m.Config())
 	require.NoError(t, err)

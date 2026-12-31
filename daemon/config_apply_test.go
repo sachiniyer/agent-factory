@@ -64,8 +64,8 @@ func TestApplyConfigRebuildsLimitDetector(t *testing.T) {
 }
 
 // TestApplyConfigReportsNetworkKeysApplied: since #2480 PR2 the network listener
-// keys apply live — the auth/CORS keys per request (livePosture), listen_addr /
-// preview_listen_addr by rebind — so a change is reported Applied, not Pending.
+// keys apply live — the auth/CORS keys per request (livePosture), listen_addr by
+// rebind — so a change is reported Applied, not Pending.
 // (The live-read enforcement and the rebind/brick-prevention behavior are pinned
 // with real listeners in listener_reload_test.go; this pins the classification the
 // save-surface notice reads.)
@@ -74,7 +74,6 @@ func TestApplyConfigReportsCanonicalNetworkKeysApplied(t *testing.T) {
 
 	values := map[string]string{
 		"network.listen_addr":            "127.0.0.1:0",
-		"network.preview_listen_addr":    "127.0.0.1:0",
 		"network.require_token":          "true",
 		"network.require_loopback_token": "true",
 		"network.cors_allowed_origins":   "https://af.example.com",

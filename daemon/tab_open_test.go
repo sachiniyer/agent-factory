@@ -210,7 +210,7 @@ func (f *webTabPortFixture) serveControl(t *testing.T, requireToken bool) (strin
 	c.RequireToken = requireToken
 	c.RequireLoopbackToken = requireToken
 	f.m.storeLivePosture(&c)
-	wl := newWebListeners(f.m, newHTTPMux(f.cs), newPreviewMux(f.cs))
+	wl := newWebListeners(f.m, newHTTPMux(f.cs))
 	f.m.webListeners = wl
 	failed, err := wl.reconcile(&c)
 	require.NoError(t, err)
@@ -444,7 +444,6 @@ func TestTabOpen_TheGuardLetsThroughOnlyAPageLoadOfTheRoute(t *testing.T) {
 		"an escaped spelling":   req(http.MethodGet, "/v1/tab%2Dopen"+q, pageLoadFrom("cross-site")),
 		"the pane's mint":       req(http.MethodGet, "/v1/tab-origin"+q, pageLoadFrom("cross-site")),
 		"another route":         req(http.MethodGet, "/v1/health", pageLoadFrom("cross-site")),
-		"the mirror's sibling":  req(http.MethodGet, "/v1/preview-auth"+q, pageLoadFrom("same-site")),
 	} {
 		d := crossSiteRefusal(r, nil, nil, true)
 		if assert.NotNil(t, d, name) {
@@ -533,4 +532,11 @@ func TestTabOpen_NoPageIsServedAtATokenURL(t *testing.T) {
 	f.cs.tabOpenHandler(rec, httptest.NewRequest(http.MethodGet, tabOpenPath+"?session=&tab=x", nil))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.False(t, f.allocated(third))
+}
+
+func mustTokenPath(t *testing.T) string {
+	t.Helper()
+	p, err := TokenPath()
+	require.NoError(t, err)
+	return p
 }

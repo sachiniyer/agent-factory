@@ -89,8 +89,9 @@ func TestNetworkSettingsAliasesUseGroupedPresence(t *testing.T) {
 					cfg, err := parseConfigTOML([]byte(parseCase.body+"\n"), "network-settings.toml")
 					require.NoError(t, err)
 					assert.Equal(t, parseCase.want, tc.read(cfg))
+					logged := withoutRetiredPreviewWarning(warnings.String())
 					if !parseCase.legacy {
-						assert.Empty(t, warnings.String())
+						assert.Empty(t, logged)
 						return
 					}
 					want := "config network-settings.toml: deprecated config key \"" + tc.legacyKey + "\"; use \"" + tc.canonical + "\"; "
@@ -99,7 +100,7 @@ func TestNetworkSettingsAliasesUseGroupedPresence(t *testing.T) {
 					} else {
 						want += "the flat alias remains supported; run `af config migrate` to rewrite it in place\n"
 					}
-					assert.Equal(t, want, warnings.String())
+					assert.Equal(t, want, logged)
 				})
 			}
 		})
@@ -147,8 +148,12 @@ func TestNetworkAliasManifestAndEffectsUseCanonicalNames(t *testing.T) {
 		assert.True(t, slices.Contains(manifestKeys, key), "manifest missing %s", key)
 		assert.False(t, slices.Contains(manifestKeys, legacy[i]), "legacy alias must not be a second row")
 		assert.True(t, slices.Contains(SettableKeys(), key), "settable list missing %s", key)
-		assert.Equal(t, EffectAppliedLive, KeyEffectClass(key))
-		assert.Equal(t, EffectAppliedLive, KeyEffectClass(legacy[i]))
+		want := EffectAppliedLive
+		if key == "network.preview_listen_addr" {
+			want = EffectNone // retired (#8972)
+		}
+		assert.Equal(t, want, KeyEffectClass(key))
+		assert.Equal(t, want, KeyEffectClass(legacy[i]))
 	}
 
 	briefing := RenderBriefing(DefaultConfig(), "config.toml")

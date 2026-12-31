@@ -24,18 +24,17 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// Per-session editor origins for REMOTE viewers (W5.2, #5571).
+// Per-session editor origins (W5.2, #5571; every viewer since #8972).
 //
-// editor_origin.go partitions an editor's browser storage per session with a
-// *.localhost label, which only works for a viewer on the daemon's own machine: a
-// remote viewer's browser resolves *.localhost to ITS loopback. Behind a single
-// front-door hostname the one thing left that separates browser origins is the
-// PORT, so an operator declares a pool (network.tab_origin_ports) and each
+// An editor keeps its workbench state (layout, terminal history) in origin-scoped
+// browser storage, so each session's editor needs an origin of its own (#2743).
+// Behind a single front-door hostname the one thing left that separates browser
+// origins is the PORT, so an operator declares a pool (network.tab_origin_ports) and each
 // session's editor is served on its own port from that pool:
 //
 //	https://<front-door hostname>:<session's port>
 //
-// The allocation is persisted (editor-origin-ports.json beside editor-origin-secret)
+// The allocation is persisted (editor-origin-ports.json in the af home)
 // so a session keeps its port, and with it its IndexedDB, across daemon restarts.
 // The daemon binds each allocated port on LOOPBACK ONLY; the operator exposes the
 // same ports (tailscale serve --https=<port> 127.0.0.1:<port>), exactly as the

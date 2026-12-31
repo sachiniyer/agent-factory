@@ -38,9 +38,8 @@ import (
 //     served on the mirror. VS Code cannot run under an opaque origin, so rule 1
 //     cannot contain it, and a workspace that controls the editor's HTML would run
 //     script as the control origin: a sandbox escape to the daemon host. It is
-//     served only on its own origin — the preview listener's per-session
-//     *.localhost name, or an editor-origin port — and the mirror answers with a
-//     notice naming how to turn one on.
+//     served only on its own origin — an editor-origin port — and the mirror
+//     answers with a notice naming how to turn one on.
 //
 // A LOCAL editor (code-server or openvscode-server spawned by this daemon on this
 // machine, for a local-worktree session) stays on the mirror when no editor origin
@@ -48,12 +47,10 @@ import (
 // workspace content, and a local workspace already runs with the operator's own
 // authority (same user, the daemon's unix socket, its token file), so the workbench
 // crosses no boundary the workspace does not already hold. Moving it would break
-// the default local editor, which has no other origin unless the operator enabled
-// network.preview_listen_addr.
+// the default local editor wherever no editor-origin port is available.
 //
 //  3. Everything an editor serves, except its own workbench, is sandboxed on EVERY
-//     route that serves an editor — the mirror, the preview listener's editor
-//     origin and an editor-origin port alike. The rule is an ALLOW-list of the
+//     route that serves an editor — the mirror and an editor-origin port alike. The rule is an ALLOW-list of the
 //     workbench's paths (editorPathKeepsItsOrigin), not a list of the routes that
 //     relay content: code-server's router matches case-insensitively, so a list
 //     of bad routes (/proxy/) misses their other spellings (/PROXY/), and every
@@ -581,8 +578,8 @@ func requestsUpgrade(r *http.Request) bool {
 
 // webTabAllowedHosts is network.allowed_hosts for this request: from the posture
 // the control listener's Host guard already built for it (one config read per
-// request), else from the live config: the preview listener and the editor-origin
-// ports put no posture in the context.
+// request), else from the live config: the editor-origin ports put no posture in
+// the context.
 func (cs *controlServer) webTabAllowedHosts(r *http.Request) []string {
 	if p, ok := requestPostureFrom(r.Context()); ok {
 		return p.allowedHosts
@@ -591,9 +588,9 @@ func (cs *controlServer) webTabAllowedHosts(r *http.Request) []string {
 }
 
 // relayedEditorNeedsOwnOrigin is the notice the mirror shows in place of a relayed
-// editor (rule 2). It names both ways to give the editor an origin of its own.
+// editor (rule 2). It names how to give the editor a port of its own.
 const relayedEditorNeedsOwnOrigin = "This session's editor runs in its workspace, so af opens it only on an " +
-	"origin of its own, never on the web UI's. To open it from this machine, set network.preview_listen_addr " +
-	"to a fixed loopback port (for example `af config set network.preview_listen_addr 127.0.0.1:8444`). " +
+	"origin of its own, never on the web UI's, and no port of network.tab_origin_ports is available to this " +
+	"browser. On this machine, `af config unset network.tab_origin_ports` restores the default pool. " +
 	"To open it from another machine, set network.tab_origin_ports and expose those ports behind your " +
 	"front door (see docs/web.md, per-session editor origins). Then reopen this tab."

@@ -325,19 +325,6 @@ func TestCrossSite_StaticShellIsUntouched(t *testing.T) {
 	assert.Equal(t, http.StatusOK, status, body)
 }
 
-// The preview listener's path space is the editor's: a cross-site, opaque-origin,
-// text/plain POST is not the cross-site guard's to refuse there, and reaches the
-// editor (whose notice answers, since no code-server runs on a test box).
-func TestCrossSite_PreviewOriginIsUntouched(t *testing.T) {
-	m, previewAddr, _, sid, tid := startPreviewDaemon(t)
-	minted := previewHostOf(t, m, previewAddr, sid, tid)
-	status, _, body := csDo(t, previewAddr, http.MethodPost, "/api/save", "x", map[string]string{
-		"Host": minted, "Origin": "null", "Sec-Fetch-Site": "cross-site", "Content-Type": "text/plain",
-	})
-	assert.False(t, refusedByGuard(status, body), "the preview origin's app owns its requests: %d %s", status, body)
-	assert.True(t, pastPreviewGate(body), "the request reached the editor: %s", body)
-}
-
 // The agent-server's static posture carries the guard too, so even a cross-site page
 // that somehow held the token could not drive it with a form.
 func TestCrossSite_AgentServerListener(t *testing.T) {

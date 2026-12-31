@@ -830,8 +830,8 @@ homes on one machine rarely share it.
 - **Open** leads to the tab's port once the pane has reached it. Before that, it
   leads to the shared address.
 
-A VS Code tab you view on this machine uses the same pool, one port per session,
-unless the [preview listener](#the-preview-listener) serves it.
+A VS Code tab uses the same pool, one port per session (see
+[Per-session editor origins](#per-session-editor-origins)).
 
 #### From a phone or another machine
 
@@ -869,9 +869,8 @@ for p in $(seq 9100 9119); do tailscale serve --bg --https=$p 127.0.0.1:$p; done
 af config set network.tab_origin_ports off
 ```
 
-Every web tab then uses the shared address (the preview listener no longer
-serves web tabs), and so does a VS Code tab on this machine that the preview
-listener does not serve. A config file that sets the key
+Every web tab and every VS Code tab then uses the shared address. A config file
+that sets the key
 to `""` also means off. `af config unset network.tab_origin_ports` brings back
 the default pool.
 
@@ -920,40 +919,25 @@ The opaque origin costs the page three things:
 When a page's own request is refused here, the pane shows a notice with the next
 step (see [Troubleshooting web tabs](#troubleshooting-web-tabs)).
 
-#### The preview listener
+#### The retired preview listener
 
-[`network.preview_listen_addr`](configuration.md#global-config) is an older way
-to give a tab an origin of its own, and it is planned to go. It now serves
-**VS Code tabs only**. Set to a fixed loopback address such as `127.0.0.1:8444`,
-it opens a second plain-HTTP port that serves each session's editor at
-`http://af<label>.localhost:8444/` (see
-[Per-session editor origins](#per-session-editor-origins)). The port never serves
-the control API, and it is off by default.
-
-Web tabs no longer use it. A web tab gets a port of the
+`network.preview_listen_addr` used to open a second port that served each tab,
+and later each VS Code tab only, at `http://af<label>.localhost:<port>/`. It no
+longer does anything (#8972): every tab uses a port of the
 [pool](#with-no-setup), else the [shared address](#the-shared-address-and-its-limits).
-Against the preview listener, that costs a web tab:
 
-- **Its own cookie jar.** All tab ports on one host share one, as described
-  below.
-- **Service workers.** A tab's port refuses them.
-- **An unlimited number of tabs.** When every port in the pool belongs to a live
-  tab, the next tab uses the shared address and the pane says so.
-
-If you had `network.preview_listen_addr` set and the pool off
-(`network.tab_origin_ports off`), web tabs viewed on this machine now use the
-shared address. Turn the pool back on with `af config unset
-network.tab_origin_ports`. An old preview address of a web tab, still open or
-bookmarked, shows "Preview address expired" and asks you to open the tab from af
-again.
-
-- It works only in a browser on the daemon's machine that resolves
-  `*.localhost` (Chromium and Firefox do; Safari does not), with the web UI on
-  plain `http://` at a loopback address. Where it works, the web UI uses it for
-  an editor before the pool.
-- Keep it on loopback. On this port the host name is the only key, and anything
-  that reaches the port can send it. af warns about a network bind and serves no
-  editors on it, so a network-bound preview listener serves nothing.
+- A config that still sets the key keeps loading, with a warning in the log, and
+  `af config set` still accepts it, with the same warning. Remove it with
+  `af config unset network.preview_listen_addr`. A later release will stop
+  accepting it.
+- Nothing listens on the old preview port any more, so an editor still open or
+  bookmarked at an old `af<label>.localhost` address shows the browser's own
+  "unable to connect" page. Open the tab from af again.
+- Each editor that used the preview listener starts with empty browser storage
+  (layout, open editors, terminal history) once, because its address changes.
+  Settings, extensions and themes are kept.
+- The `editor-origin-secret` file in the af home is no longer used, and you can
+  delete it.
 
 #### Who can open a tab's address
 
@@ -1109,11 +1093,10 @@ shows "VS Code is still starting…" and resolves itself.
 **An off-box session's editor opens only on an origin of its own.** Its bytes come
 from the session's workspace, and VS Code cannot run sandboxed, so af never serves
 it on the web UI's address: a compromised workspace would otherwise run script as
-the web UI itself. It opens on the [per-session editor
-origin](#per-session-editor-origins) when `network.preview_listen_addr` is set to a
-fixed loopback port and you view from this machine, or on a [port of
-`network.tab_origin_ports`](#from-a-phone-or-another-machine) when you view from
-elsewhere. With neither, the pane says which one to turn on.
+the web UI itself. It opens on its [per-session editor
+origin](#per-session-editor-origins), a port of `network.tab_origin_ports` (or of
+the default pool when you view from this machine). With no port available, the
+pane says how to get one.
 
 #### Per-session editor origins
 
@@ -1124,13 +1107,12 @@ workspace. On one shared origin, *Terminal: Run Recent Command* in one session
 would offer another session's commands, which can hold paths, branch names and
 secrets.
 
-- From this machine, with `network.preview_listen_addr` on a fixed loopback port,
-  the editor gets a `*.localhost` origin on that port. Unlike a web tab's, it is
-  the same after a restart, because the layout and history live behind it. It is
-  derived from `editor-origin-secret` in the af home; delete that file and every
-  editor starts fresh. A network bind or a `:0` port gives editors no origin.
-- Otherwise the editor gets a port of `network.tab_origin_ports`, or of the
-  default pool when you view from this machine (see [Web tabs](#with-no-setup)).
+- The editor gets a port of `network.tab_origin_ports`, or of the default pool
+  when you view from this machine (see [Web tabs](#with-no-setup)). It keeps the
+  port across restarts, so its layout and history are kept too.
+- An editor never takes a port that has served a web tab, because a page of that
+  tab could still be open. When no other port is free, the editor uses the
+  shared address and the pane says so.
 - An editor's state does not move when its origin changes, so it starts empty
   once. Settings, extensions and themes are shared by every session's editor and
   are kept.
@@ -1183,8 +1165,8 @@ tab survives a restart and simply starts a new editor when you next open it.
     a notebook's HTML output, or an extension's view, runs with the editor's origin.
     For a local editor opened on the web UI's address, that is the web UI's origin,
     with its token. Open notebooks only from repositories you trust there, or give
-    local editors an origin of their own: `network.preview_listen_addr` when you
-    view from this machine, `network.tab_origin_ports` from elsewhere (above).
+    local editors an origin of their own: the default pool when you view from
+    this machine, `network.tab_origin_ports` from elsewhere (above).
     af bounds who may load those pages as a class, not by name: an editor's static
     documents are framed or navigated only by the editor's own origin. A page under
     the editor's static tree loaded into a nested browsing context (an iframe,

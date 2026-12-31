@@ -100,9 +100,8 @@ var settableKeySpecs = map[string]settableKeySpec{
 	"network.listen_addr": {kind: cfgString, section: "network", validate: func(_, v string) error {
 		return validateListenAddrValue(v)
 	}},
-	// The preview origin's bind address (#1856). Same address grammar as
-	// listen_addr, so the identical validator — an empty value disables the
-	// second listener, any host:port binds it.
+	// Retired (#8972): still settable for one release, with a warning, so a
+	// script that sets it keeps working. It binds nothing.
 	"network.preview_listen_addr": {kind: cfgString, section: "network", validate: func(_, v string) error { return validateListenAddrValue(v) }},
 	"network.tab_origin_ports":    {kind: cfgString, section: "network", validate: validateTabOriginPorts},
 	// A []string written as a single-line TOML array, comma-separated on the CLI

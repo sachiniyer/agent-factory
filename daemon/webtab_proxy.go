@@ -403,13 +403,22 @@ func cleanWebTabTokenBootstrap(w http.ResponseWriter, r *http.Request) bool {
 	return cleanBootstrapToken(w, r, webtabTokenQueryParam, webtabTokenCookie, webtabPathPrefix)
 }
 
-// afCredentialQueryParams is the full set of private query params any af auth gate
-// will accept as a bearer: the daemon's (af_webtab_token) and the preview origin's
-// (af_preview_token). The clean-before-render sanitizer must scrub EVERY one of
-// them from the URL it redirects to, not just the one the current flow authorized
-// on — see cleanBootstrapToken. This is the webtab_url.go rule ("the STRIPPED set
-// must cover everything the AUTH GATE would ACCEPT") applied to the redirect URL,
-// which is the surface #2400 is actually about.
+// previewTokenCookie and previewTokenQueryParam are the RETIRED preview-credential
+// transports (#1856 step 3a). Nothing mints or accepts either any more, but both
+// names are still scrubbed from anything travelling toward a previewed dev server:
+// an upgraded browser can still hold one, and the rule is "strip everything any af
+// gate has ever accepted".
+const previewTokenCookie = "af_preview_token"     //nolint:gosec // cookie name, not a credential
+const previewTokenQueryParam = "af_preview_token" //nolint:gosec // query-param name, not a credential
+
+// afCredentialQueryParams is every private query param any af auth gate has ever
+// accepted as a bearer: the daemon's (af_webtab_token, still accepted) and the
+// retired preview origin's (af_preview_token, now only stripped). The
+// clean-before-render sanitizer must scrub EVERY one of them from the URL it
+// redirects to, not just the one the current flow authorized on — see
+// cleanBootstrapToken. This is the webtab_url.go rule ("the STRIPPED set must
+// cover everything the AUTH GATE would ACCEPT") applied to the redirect URL, which
+// is the surface #2400 is actually about.
 var afCredentialQueryParams = []string{webtabTokenQueryParam, previewTokenQueryParam}
 
 // cleanBootstrapToken is the #2400 clean-before-render primitive, shared by the
@@ -505,7 +514,7 @@ func forwardAppCookies(r *http.Request) {
 }
 
 // isAfCredentialCookie reports whether name is one of af's own cookies: the
-// mirror's token, the preview origin's, or a pool port's key or epoch. They are
+// mirror's token, the retired preview origin's, or a pool port's key or epoch. They are
 // kept from the upstream on the way in (forwardAppCookies) and refused from it on
 // the way out (rewriteSetCookiePaths).
 func isAfCredentialCookie(name string) bool {
@@ -518,46 +527,15 @@ func isAfCredentialCookie(name string) bool {
 // /v1/webtab/ token cookie. Domain is dropped so the cookie defaults to the proxy
 // (daemon) host rather than the dev server's own host. Unparseable Set-Cookie
 // lines are passed through untouched.
-// repartitionPreviewCookie makes an upstream app cookie usable inside a per-tab
-// preview frame, which is a CROSS-SITE context.
-//
-// This is the dev app's cookies, not af's, and it is a regression the origin split
-// causes rather than one it inherits. On the mirrored route the frame is same-origin
-// with the SPA, so an ordinary session cookie — no SameSite attribute, therefore Lax
-// by default — is sent and login flows work. On a per-tab origin the frame's site
-// differs from the top-level's ("localhost" is an effective TLD), so its
-// site-for-cookies is null and EVERY Lax or Strict cookie is withheld, including
-// same-origin ones. A cookie-backed app (Django, Rails, Laravel, anything with
-// sessions) would look permanently logged out the moment an operator enabled
-// preview_listen_addr.
-//
-// SameSite=None is therefore not a relaxation here: in this context Lax and Strict
-// mean "never sent at all", so the cookie is inert either way and rewriting it is the
-// only spelling under which it functions. Secure rides along because None requires
-// it, and *.localhost is a potentially-trustworthy origin so the browser accepts it
-// over plain HTTP. Partitioned (CHIPS) keeps the cookie in a jar keyed to this
-// top-level site, so the rewrite does not quietly create an ambient third-party
-// cookie and it survives third-party-cookie blocking.
-//
-// Applied ONLY on a preview origin: the mirror keeps the app's own semantics
-// untouched, so nothing changes for the deployment that has them working today.
-func repartitionPreviewCookie(c *http.Cookie) {
-	c.SameSite = http.SameSiteNoneMode
-	c.Secure = true
-	c.Partitioned = true
-}
-
 // A cookie named like one of af's own (isAfCredentialCookie) is dropped, whatever
 // the route. Cookies are scoped by host, not port (RFC 6265 §8.5), so on a pool
 // port a previewed dev server could otherwise overwrite another tab's key or
 // epoch cookie, which a page's own script cannot do to an HttpOnly cookie but a
 // response header can (#8816).
 //
-// repartition applies repartitionPreviewCookie, for a *.localhost preview origin
-// only. A pool port's frame is same-site with the web UI (one host), so the app's
-// own SameSite works there unchanged, and forcing Secure would make a browser on
-// a plain-HTTP pool port drop every app cookie.
-func rewriteSetCookiePaths(h http.Header, prefix string, repartition bool) {
+// The app's own SameSite is kept on every route: a pool port's frame is same-site
+// with the web UI (one host), and the mirror is same-origin with it.
+func rewriteSetCookiePaths(h http.Header, prefix string) {
 	values := h.Values("Set-Cookie")
 	if len(values) == 0 {
 		return
@@ -589,9 +567,6 @@ func rewriteSetCookiePaths(h http.Header, prefix string, repartition bool) {
 		orig = "/" + strings.TrimLeft(orig, "/")
 		c.Path = joinURLPath(prefix, orig)
 		c.Domain = "" // default to the proxy host
-		if repartition {
-			repartitionPreviewCookie(c)
-		}
 		if s := c.String(); s != "" {
 			rewritten = append(rewritten, s)
 		}
@@ -712,7 +687,7 @@ func rewriteOriginHeader(h http.Header, target *url.URL, ownOrigin string) {
 
 // corsGrantHeaders are the response headers by which a server hands a DIFFERENT
 // origin permission to read it (or to time it). Every one is stripped from an
-// upstream response on a per-tab preview origin: cross-tab isolation there is the
+// upstream response on a tab's own origin (a pool port): cross-tab isolation there is the
 // browser's refusal to expose one tab origin's response to another, and each of
 // these is a way for the previewed dev server to waive exactly that refusal.
 //

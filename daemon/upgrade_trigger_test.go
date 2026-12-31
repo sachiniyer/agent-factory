@@ -139,7 +139,7 @@ func stubTriggerEnv(t *testing.T) (string, string, []byte) {
 
 func readyLifecycle(t *testing.T) *daemonLifecycle {
 	t.Helper()
-	l, err := newDaemonLifecycle("", "", "")
+	l, err := newDaemonLifecycle("", "")
 	require.NoError(t, err)
 	l.markRestoreComplete()
 	require.NoError(t, l.markReady())

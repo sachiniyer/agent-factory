@@ -18,7 +18,7 @@ import (
 // startup config m.cfg is deliberately separate — it backs only the keys that do
 // NOT hot-reload: branch_prefix (title-reservation helpers). The network
 // listener keys used to read m.cfg too; #2480 PR2 made them
-// applied-live (livePosture per request; network.listen_addr/network.preview_listen_addr rebind in
+// applied-live (livePosture per request; network.listen_addr rebind in
 // place), so they no longer do.
 func (m *Manager) Config() *config.Config {
 	if p := m.live.Load(); p != nil {
@@ -116,10 +116,10 @@ type ApplyConfigResult struct {
 	// since #5137 — the refused posture reports its own reason on the same
 	// channel), the listener-refusal reason itself, and a listener rebind failure
 	// (bind-new-before-close kept the OLD listener serving, so the requested
-	// network.listen_addr / network.preview_listen_addr did NOT take effect). A save
+	// network.listen_addr did NOT take effect). A save
 	// surface shows these so the user learns when a socket key did not apply.
 	Warnings []string
-	// FailedListenerKeys names the socket keys (network.listen_addr / network.preview_listen_addr)
+	// FailedListenerKeys names the socket keys (network.listen_addr)
 	// whose live rebind failed, and network.tab_origin_ports when no port of a
 	// newly saved pool can be bound, so a save surface can word THAT key's notice as
 	// deferred rather than falsely "applied". The auth/CORS keys never appear here —
@@ -189,10 +189,9 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"default_host":                   func(a, b *config.Config) bool { return a.DefaultHost != b.DefaultHost },
 	"default_backend":                func(a, b *config.Config) bool { return a.DefaultBackend != b.DefaultBackend },
 	// Network listener keys — applied-live since #2480 PR2: the auth/CORS keys are
-	// read per request (livePosture); network.listen_addr / network.preview_listen_addr rebind the
+	// read per request (livePosture); network.listen_addr rebind the
 	// socket in place (webListeners.reconcile, below in ApplyConfig).
 	"network.listen_addr":            func(a, b *config.Config) bool { return a.ListenAddr != b.ListenAddr },
-	"network.preview_listen_addr":    func(a, b *config.Config) bool { return a.PreviewListenAddr != b.PreviewListenAddr },
 	"network.tab_origin_ports":       func(a, b *config.Config) bool { return a.TabOriginPorts != b.TabOriginPorts },
 	"network.require_token":          func(a, b *config.Config) bool { return a.RequireToken != b.RequireToken },
 	"network.require_loopback_token": func(a, b *config.Config) bool { return a.RequireLoopbackToken != b.RequireLoopbackToken },
@@ -317,18 +316,12 @@ func (m *Manager) ApplyConfig() (ApplyConfigResult, error) {
 	// apply that successfully restores the listener would then see
 	// wasExposed=true and suppress the exposure notice for the transition from
 	// no listener to an exposed one. Reserve the old.ListenAddr fallback for
-	// managers with no webListeners at all. The same pre-apply capture is
-	// needed for the preview listener's exposure transition (below): when a
-	// prior preview rebind failed, old.PreviewListenAddr carries the
-	// never-bound requested address while the socket still serves the
-	// previously bound one, so wasPreviewExposed must be computed from the
-	// kernel-resolved bound address, not the requested one.
+	// managers with no webListeners at all.
 	//
 	// The refusal reason the listener already carries is likewise captured
 	// pre-apply so the warning below is transition-gated: a refused posture
 	// that stays refused across an unrelated save does not re-emit it.
 	preReconcileServingAddr := old.ListenAddr
-	preReconcilePreviewAddr := old.PreviewListenAddr
 	preReconcileRefusal := ""
 	// The #5183 probation token floor (upgrade-candidate window) makes the
 	// EFFECTIVE token demand stricter than either config generation says: a
@@ -340,7 +333,6 @@ func (m *Manager) ApplyConfig() (ApplyConfigResult, error) {
 	preReconcileFloored := false
 	if m.webListeners != nil {
 		preReconcileServingAddr = m.ListenerAddress("network.listen_addr")
-		preReconcilePreviewAddr = m.ListenerAddress("network.preview_listen_addr")
 		preReconcileFloored = m.tokenFloorArmed()
 		if m.lifecycle != nil {
 			preReconcileRefusal = m.lifecycle.snapshot().listeners.TCPRefusalReason
@@ -389,7 +381,7 @@ func (m *Manager) ApplyConfig() (ApplyConfigResult, error) {
 	// handlers read the swapped live config per request, so network.require_token /
 	// network.require_loopback_token / network.cors_allowed_origins take effect on the next request
 	// with no action here, and DECOUPLED from any rebind (a security tightening lands
-	// whether or not a socket rebind succeeds). Only a network.listen_addr / network.preview_listen_addr
+	// whether or not a socket rebind succeeds). Only a network.listen_addr
 	// change is a socket operation: reconcile rebinds it bind-new-before-close. A
 	// rebind that fails keeps the OLD listener serving and is reported deferred with
 	// the reason — never silently dropped.
@@ -529,65 +521,6 @@ func (m *Manager) ApplyConfig() (ApplyConfigResult, error) {
 	}
 	if postReconcileRefusal != "" && postReconcileRefusal != preReconcileRefusal {
 		result.Warnings = append(result.Warnings, postReconcileRefusal)
-	}
-
-	// The web-tab preview listener's exposure notice (#1856) — the preview analog
-	// of the control-plane block above, closing the asymmetry the live-rebind path
-	// introduced: ApplyConfigResult.Warnings is the channel every config-save surface
-	// (CLI / TUI / web toast) renders, and the control-plane block was the only one
-	// routed onto it. A live save that transitions network.preview_listen_addr from
-	// unset/loopback INTO a network-routable bind rebinds the preview listener (the
-	// one bind path above) but produced NO warning on the save surface — the parallel
-	// PreviewListenerExposureNotice reached only the daemon log via bindPreviewLocked,
-	// which no save-surface client reads. So the operator was told about one exposure
-	// and not the other.
-	//
-	// PreviewListenerExposureNotice does NOT gate on network.require_token — the
-	// preview origin never serves the daemon control plane, and each tab's own
-	// hostname is its credential, so the control listener's token posture says
-	// nothing about who may read a preview (see config/authposture.go). The one
-	// question is whether the SERVING preview bind is reachable from the network,
-	// i.e. non-empty and non-loopback. That is the SAME condition
-	// PreviewListenerExposureNotice gates on, inlined here as the predicate authority
-	// so the transition decision and the notice text cannot drift apart.
-	//
-	// The transition is gated the same way as the control plane
-	// (!wasPreviewExposed && servingPreviewExposed) so an ALREADY network-bound
-	// preview does not re-emit on every unrelated save (the warning-fatigue contract
-	// the control-plane "at most once per daemon start" discipline and the per-write
-	// exposureWarning emitter both enforce). The residual gap that gate opens — an
-	// operator on an already-preview-exposed daemon moving the bind between two
-	// non-loopback addresses — is closed by exposureWarning firing on every exposed
-	// network.preview_listen_addr WRITE (config/configset.go), matching the
-	// control-plane "warn on every exposed write of the changed key" semantic.
-	//
-	// The notice describes the SERVING posture (m.ListenerAddress, the
-	// kernel-resolved bound address), not the REQUESTED one, for the same reason as
-	// the control plane: a failed rebind leaves the old preview listener serving
-	// while config has already moved to the address that never bound. Keying on the
-	// requested posture would (1) fire a false-positive notice when the still-serving
-	// preview is loopback (not exposed), and (2) name an un-bound requested address on
-	// a genuine transition reached only by a successful bind. preReconcilePreviewAddr
-	// is captured before reconcile for the same reason preReconcileServingAddr is:
-	// old.PreviewListenAddr after a prior failed rebind carries the requested address
-	// that never bound, not the one still serving.
-	wasPreviewExposed := preReconcilePreviewAddr != "" && !config.IsLoopbackListenAddr(preReconcilePreviewAddr)
-	servingPreviewAddr := newCfg.PreviewListenAddr
-	if m.webListeners != nil {
-		servingPreviewAddr = m.ListenerAddress("network.preview_listen_addr")
-	}
-	servingPreviewExposed := servingPreviewAddr != "" && !config.IsLoopbackListenAddr(servingPreviewAddr)
-	if !wasPreviewExposed && servingPreviewExposed {
-		// PreviewListenerExposureNotice formats the address out of
-		// cfg.PreviewListenAddr, so build a throwaway config carrying the SERVING
-		// bound address — the notice must name the address the daemon is actually
-		// reachable on, not the one the operator merely asked for (and that may
-		// never have bound).
-		serving := *newCfg
-		serving.PreviewListenAddr = servingPreviewAddr
-		if notice := config.PreviewListenerExposureNotice(&serving); notice != "" {
-			result.Warnings = append(result.Warnings, notice)
-		}
 	}
 
 	// Account-handoff discovery (#6817): a project-level [account_handoff]

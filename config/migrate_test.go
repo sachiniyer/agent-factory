@@ -344,7 +344,8 @@ func TestDeprecatedKeyWarningsNameTheMigrateVerb(t *testing.T) {
 				_, err = parseConfigTOML([]byte(tc.body), "config.toml")
 			}
 			require.NoError(t, err)
-			logged := warnings.String()
+			// The retired-key warning names its own remedy (`af config unset`).
+			logged := withoutRetiredPreviewWarning(warnings.String())
 			require.NotEmpty(t, logged, "the fixture must warn, or the pin proves nothing")
 			for _, line := range strings.Split(strings.TrimRight(logged, "\n"), "\n") {
 				assert.Contains(t, line, "af config migrate",

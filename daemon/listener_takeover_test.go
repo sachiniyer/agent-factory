@@ -82,10 +82,9 @@ func TestSecondHomeDaemonNeverTakesDefaultPortFromForeignDaemon(t *testing.T) {
 	// preview disabled, under the non-default home set above.
 	cfg := config.DefaultConfig()
 	cfg.ListenAddr = contested
-	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
-	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	t.Cleanup(func() { _ = wl.close() })
 
@@ -128,10 +127,9 @@ func takeoverFixture(t *testing.T) (wl *webListeners, defHome, myHome string) {
 	defaultHomeDir = func() (string, error) { return defHome, nil }
 	t.Cleanup(func() { defaultHomeDir = oldDefaultHome })
 	cfg := config.DefaultConfig()
-	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
-	wl = newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl = newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	t.Cleanup(func() { _ = wl.close() })
 	return wl, defHome, myHome
@@ -673,10 +671,9 @@ func TestDefaultHomeDaemonKeepsRetry(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	cfg.ListenAddr = contested
-	cfg.PreviewListenAddr = ""
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
-	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}), newPreviewMux(&controlServer{manager: m}))
+	wl := newWebListeners(m, newHTTPMux(&controlServer{manager: m}))
 	m.webListeners = wl
 	t.Cleanup(func() { _ = wl.close() })
 

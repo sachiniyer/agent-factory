@@ -502,18 +502,16 @@ func TestPoolPortCrossOriginRefusal_IsPure(t *testing.T) {
 }
 
 func TestRewriteSetCookiePaths_DropsAfCookiesOnEveryRoute(t *testing.T) {
-	for _, repartition := range []bool{false, true} {
-		h := http.Header{}
-		h.Add("Set-Cookie", "app=1; Path=/")
-		h.Add("Set-Cookie", webtabTokenCookie+"=x; Path=/")
-		h.Add("Set-Cookie", previewTokenCookie+"=x; Path=/")
-		h.Add("Set-Cookie", editorPortCookiePrefix+"9100=x; Path=/")
-		h.Add("Set-Cookie", editorPortCookiePrefix+"9100=\"x y\"; Path=/") // a line Go's parser may refuse
-		rewriteSetCookiePaths(h, "", repartition)
-		values := h.Values("Set-Cookie")
-		require.Len(t, values, 1, "%v", values)
-		assert.True(t, strings.HasPrefix(values[0], "app=1"))
-	}
+	h := http.Header{}
+	h.Add("Set-Cookie", "app=1; Path=/")
+	h.Add("Set-Cookie", webtabTokenCookie+"=x; Path=/")
+	h.Add("Set-Cookie", previewTokenCookie+"=x; Path=/")
+	h.Add("Set-Cookie", editorPortCookiePrefix+"9100=x; Path=/")
+	h.Add("Set-Cookie", editorPortCookiePrefix+"9100=\"x y\"; Path=/") // a line Go's parser may refuse
+	rewriteSetCookiePaths(h, "")
+	values := h.Values("Set-Cookie")
+	require.Len(t, values, 1, "%v", values)
+	assert.True(t, strings.HasPrefix(values[0], "app=1"))
 }
 
 func TestBootstrapNext_OnlySameOriginPaths(t *testing.T) {
@@ -907,4 +905,21 @@ func TestTabPort_WebTabVictimOrder(t *testing.T) {
 	f.m.editorPorts.lastUsed[f.portA] = 0
 	f.get(f.portA, "/")
 	assert.NotZero(t, f.m.editorPorts.lastUsed[f.portA])
+}
+
+// The MIRRORED route relays the dev server's CORS headers and its cookie
+// semantics: it is same-origin with the web UI and always has. A tab's own port
+// strips the CORS grants instead (TestTabPort_WebTabIsServedOnItsOwnOriginWithoutAfCredentials).
+func TestMirrorRoute_RelaysUpstreamCORSAndCookies(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, webtabPathPrefix+f.sid+"/"+f.tabA+"/page", nil)
+	newHTTPMux(f.cs).ServeHTTP(rec, req)
+	assert.Equal(t, "*", rec.Header().Get("Access-Control-Allow-Origin"), "the mirror keeps relaying upstream CORS")
+	setCookie := strings.Join(rec.Header().Values("Set-Cookie"), "\n")
+	assert.Contains(t, setCookie, "app=1")
+	assert.Contains(t, setCookie, "SameSite=Lax", "the app's own SameSite is kept")
+	assert.NotContains(t, setCookie, "Partitioned")
+	assert.NotContains(t, setCookie, "Secure", "and is not forced Secure on a plain-HTTP mirror")
+	assert.NotContains(t, setCookie, editorPortCookiePrefix, "af's own cookie names never come from upstream")
 }

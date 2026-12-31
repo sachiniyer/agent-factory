@@ -104,10 +104,7 @@ socket (`sandbox-callback.sock`) the in-sandbox `af` reaches over the
 supervised SSH connection. All are owner-only (`0600`). It also binds TCP
 listeners: the web listener on
 `network.listen_addr` (default `127.0.0.1:8443`) serves the bundled web client
-and the same HTTP API — set the key to `""` to turn it off — and, when
-`network.preview_listen_addr` is set (empty by default), a preview listener
-that hosts, on a loopback fixed port, per-session VS Code editor origins (web
-tabs no longer use it, #8960) — never the control API. A daemon under a non-default
+and the same HTTP API — set the key to `""` to turn it off. A daemon under a non-default
 `AGENT_FACTORY_HOME` never takes the default web port away from another AF
 home's daemon: when the port is held by (or claimed for) another home's
 daemon the web listener is refused — logged, and named by `af doctor` and

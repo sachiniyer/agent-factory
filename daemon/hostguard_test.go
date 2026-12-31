@@ -143,24 +143,20 @@ func TestHostGuard_AdmitsLoopbackNamesOnAnyPort(t *testing.T) {
 }
 
 // A *.localhost SUBDOMAIN is refused on the control listener — including one in
-// the exact shape af mints for its preview and editor origins. Safari before
-// macOS 26 resolves *.localhost through the network's DNS (WebKit bug 160504), so
-// a hostile resolver can serve a page under such a name and rebind it to
-// 127.0.0.1; the af label shape is public, and this listener does not check the
-// per-label credential, so admitting the shape would admit an attacker's label.
-// af's own *.localhost origins live on the preview listener (pinned below). An
-// operator who wants one here can still list it.
+// the shape af once minted for its preview origins (af + 32 base32 chars, and the
+// afprobe label). Safari before macOS 26 resolves *.localhost through the
+// network's DNS (WebKit bug 160504), so a hostile resolver can serve a page under
+// such a name and rebind it to 127.0.0.1. An operator who wants one can still
+// list it.
 func TestHostGuard_RefusesLocalhostSubdomains(t *testing.T) {
 	m, addr, port := hostGuardListener(t)
-	forged := "af" + strings.Repeat("a", previewLabelEncoding.EncodedLen(previewLabelBytes)) + previewHostSuffix
-	require.True(t, isPreviewLabel(strings.TrimSuffix(forged, previewHostSuffix)), "the forged label must have af's exact shape")
+	forged := "af" + strings.Repeat("a", 32) + ".localhost"
 	for _, host := range []string{
 		"x.localhost:" + port,
 		"Editor.LOCALHOST",
 		"evil.localhost.",
 		forged + ":" + port,
-		editorOriginLabel("secret", "sid") + previewHostSuffix,
-		previewProbeLabel + previewHostSuffix,
+		"afprobe.localhost",
 	} {
 		status, _, body := hostDo(t, addr, http.MethodPost, host, "/v1/Snapshot", "{}")
 		assert.Equal(t, http.StatusMisdirectedRequest, status, "Host %q must be refused: %s", host, body)
@@ -352,42 +348,6 @@ func TestHostGuard_EditorOriginPort(t *testing.T) {
 	f.m.storeLivePosture(&next)
 	assert.NotEqual(t, http.StatusMisdirectedRequest, do(front), "one allowed_hosts entry covers the pool ports too, on their own port")
 	assert.Equal(t, http.StatusMisdirectedRequest, do(fmt.Sprintf("attacker.example:%d", f.portA)))
-}
-
-// The preview listener keeps its own, stricter Host rule: only af-minted
-// *.localhost labels are served, and a rebound name gets the fixed 404 on every
-// kind of route — static, /v1 read, /v1 mutating, WS upgrade — before the gate.
-// af's minted preview origin keeps working there; a forged label of af's exact
-// shape reaches the gate and never a tab.
-func TestHostGuard_PreviewListenerRefusesForeignHosts(t *testing.T) {
-	m, previewAddr, _, sid, tid := startPreviewDaemon(t)
-	client := previewHTTPClient()
-	minted := previewHostOf(t, m, previewAddr, sid, tid)
-	require.True(t, pastPreviewGate(readAllString(t, previewHostGet(t, client, previewAddr, minted, "/"))),
-		"the minted editor *.localhost origin is served")
-	forgedResp := previewHostGet(t, client, previewAddr,
-		"af"+strings.Repeat("a", previewLabelEncoding.EncodedLen(previewLabelBytes))+previewHostSuffix, "/")
-	forgedBody := readAllString(t, forgedResp)
-	assert.NotContains(t, forgedBody, "server=auth", "a shape-valid label af never minted must not reach a dev server")
-	_, port, err := net.SplitHostPort(previewAddr)
-	require.NoError(t, err)
-	foreign := "attacker.example:" + port
-	for _, rt := range []struct{ method, path, body string }{
-		{http.MethodGet, "/", ""},
-		{http.MethodPost, "/v1/Snapshot", "{}"},
-		{http.MethodPost, "/v1/KillSession", `{"title":"x"}`},
-	} {
-		status, _, body := hostDo(t, previewAddr, rt.method, foreign, rt.path, rt.body)
-		assert.Equal(t, http.StatusNotFound, status, "%s %s", rt.method, rt.path)
-		assert.Contains(t, body, "af preview origin")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_, resp, err := websocket.Dial(ctx, "ws://"+loopbackDialAddr(previewAddr)+"/v1/events",
-		&websocket.DialOptions{HTTPClient: loopbackHTTPClient, Host: foreign})
-	require.Error(t, err)
-	require.NotNil(t, resp)
-	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
 func TestTightenFrozenPostureIntersectsAllowedHosts(t *testing.T) {

@@ -16,12 +16,12 @@ import (
 // The web-tab reverse proxy's SERVE core, shared by the two ways a tab is
 // addressed (#1856 step 3b):
 //
-//	app origin      http://<daemon>/v1/webtab/<sid>/<tid>/<upstream path>
-//	preview origin  http://af<label>.localhost:<preview>/<upstream path>
+//	app origin  http://<daemon>/v1/webtab/<sid>/<tid>/<upstream path>
+//	own origin  http://<host>:<pool port>/<upstream path>
 //
 // They differ in exactly one value — the browser path PREFIX the tab hangs under,
-// "/v1/webtab/<sid>/<tid>" on the app origin and "" on its own preview origin — and
-// in nothing else. That is why they share one implementation rather than two:
+// "/v1/webtab/<sid>/<tid>" on the app origin and "" on its own origin — and in
+// nothing else. That is why they share one implementation rather than two:
 // every invariant this route keeps being re-broken on (#1806, #1810, #1811, #1858,
 // #1865, #1875, #1878) is a property of this function, so a second copy would be a
 // second place to lose them. The prefix-aware rewrites (Set-Cookie Path, Location,
@@ -58,8 +58,8 @@ type webTabRoute struct {
 	//     back to the target's path;
 	//   - upstream CORS headers are stripped, so a dev server cannot hand another
 	//     tab's origin permission to read it;
-	//   - X-Forwarded-Host is overwritten with the target's, so the unguessable host
-	//     label never reaches the dev server.
+	//   - X-Forwarded-Host, Origin and Referer are rewritten to the target's, so the
+	//     dev server sees the address it would have seen served directly.
 	previewOrigin bool
 	// poolPort marks a request served on a tab_origin_ports pool port (an editor's
 	// or, since #8816, a web tab's). Pool ports share one hostname, so every other
@@ -107,10 +107,9 @@ type webTabRoute struct {
 //
 // The one thing the mirror still cannot express is an ABSOLUTE-path asset
 // (/assets/app.js): it resolves against the daemon origin's root and escapes the
-// prefix, so it 404s honestly (#1811) rather than loading. That is what the per-tab
-// PREVIEW origin fixes (previewOriginHandler), by giving the tab an origin whose
-// root IS the upstream root — this route stays exactly as it is, and remains the
-// only one a REMOTE viewer can use.
+// prefix, so it 404s honestly (#1811) rather than loading. That is what a tab's own
+// pool port fixes (serveWebTabPort), by giving the tab an origin whose root IS the
+// upstream root — this route stays exactly as it is, and remains the fallback.
 //
 // It proxies ONLY loopback targets (localhost/127.0.0.1/::1); an external target
 // is rejected here (it is iframed directly by the web UI, never routed through the
@@ -165,10 +164,8 @@ func (cs *controlServer) webTabProxyHandler(w http.ResponseWriter, r *http.Reque
 // rewrite exists to contain; send the matching https spelling too and a foreign
 // origin gets laundered instead.
 //
-// So the scheme comes from the connection alone. The preview origin is plain HTTP by
-// construction: af terminates no TLS, and per-tab origins are *.localhost, which is
-// same-machine only — there is no legitimate TLS-terminating front on this route for
-// r.TLS to be missing behind.
+// So the scheme comes from the connection alone, never from a header a client can
+// set.
 func requestOwnOrigin(r *http.Request) string {
 	scheme := "http"
 	if r.TLS != nil {
@@ -178,7 +175,7 @@ func requestOwnOrigin(r *http.Request) string {
 }
 
 // serveWebTabRoute is the proxy itself, for a tab already resolved to a route. It
-// is reached from BOTH origins (webTabProxyHandler, previewOriginHandler) and holds
+// is reached from BOTH origins (webTabProxyHandler, the pool ports) and holds
 // every invariant of the route in one place.
 func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request, route webTabRoute) {
 	if cs.manager == nil {
@@ -594,7 +591,7 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// this tab's proxy path (and Domain dropped so it defaults to the proxy
 			// host) so the cookie lands on the right path and coexists with the
 			// daemon's token cookie.
-			rewriteSetCookiePaths(resp.Header, tabPathPrefix, route.previewOrigin && !route.poolPort)
+			rewriteSetCookiePaths(resp.Header, tabPathPrefix)
 			// Send the app's own redirects back through the prefix rather than out
 			// to the daemon's origin, which is where a bare "/login" would otherwise
 			// land (#1843).

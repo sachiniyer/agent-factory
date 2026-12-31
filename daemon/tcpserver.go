@@ -100,24 +100,6 @@ func webListenerPolicy(cfg *config.Config) tokenGatePolicy {
 	}
 }
 
-// previewListenerPolicy is the token-gate posture for the web-tab preview
-// listener (#1856). It is a SEPARATE seam from webListenerPolicy on purpose: the
-// preview origin is not the control-plane listener and does not inherit its
-// require_token/require_loopback_token posture.
-//
-// It returns the STRICT zero value — credential mandatory for every peer, no
-// exemptions — deliberately. The preview origin serves untrusted, repo/agent-
-// controlled content, and its credential is the PER-TAB origin label
-// (previewOriginAuth), not the daemon bearer — so it must NOT inherit the control
-// plane's require_token/require_loopback_token relaxations, under which the web UI
-// opens with no token. Here the credential is mandatory for every peer, always: the
-// gate re-derives the label of the tab the request's Host names and compares. A
-// loopback browser is exactly the peer this must authenticate — exempting it would
-// make every tab's preview readable from every other tab's origin.
-func previewListenerPolicy(_ *config.Config) tokenGatePolicy {
-	return tokenGatePolicy{}
-}
-
 // webShell selects whether a TCP listener also serves the embedded browser SPA.
 // Only the daemon's own web listener does: the SPA speaks the daemon's REST
 // surface (/v1/Snapshot, /v1/CreateSession, …), which the agent-server does not
@@ -138,31 +120,17 @@ const (
 	withoutWebShell webShell = iota
 	// withWebShell serves the browser SPA on every non-/v1 path — the daemon.
 	withWebShell
-	// previewShell wraps the preview listener in previewShellHandler, which answers a
-	// request whose Host carries no af-shaped per-tab label with the preview origin's
-	// OWN explanatory 404 and passes everything else to the gate. It must NOT reuse
-	// withoutWebShell's message: that text names the control-plane address, which the
-	// preview port must not advertise (least of all to an unauthenticated peer), and
-	// "agent-server" is simply wrong here (#1856).
-	//
-	// Note it filters by HOST, not by path: on a per-tab preview origin the tab owns
-	// the whole path space (including /v1/...), so a path filter would shadow a real
-	// route of the app being previewed.
-	previewShell
 )
 
 // tcpListenerAuth overrides the credential a listener's gate uses. Nil selects
 // the default: the file-backed daemon bearer token (EnsureToken/LoadToken), used
-// by the control-plane and agent-server listeners. The web-tab PREVIEW listener
-// (#1856) passes a non-nil value to authenticate its SEPARATE per-tab credential on
-// a distinct query/cookie transport, so the daemon bearer never reaches the preview
-// origin.
+// by the control-plane listener. A non-nil value authenticates a SEPARATE
+// credential derived per request (the agent-server's).
 type tcpListenerAuth struct {
 	// expectedForRequest returns the credential THIS request must present, derived
-	// per request (the preview listener's per-tab HMAC label, keyed on the tab its
-	// Host names). It becomes authGate.expectedTokenForRequest. There is no single
-	// credential to advertise, so the banner token is empty and per-tab origins are
-	// vended via /v1/preview-auth. Fail-closed: an empty return denies (ConstantTimeEqual).
+	// per request. It becomes authGate.expectedTokenForRequest. There is no single
+	// credential to advertise, so the banner token is empty. Fail-closed: an empty
+	// return denies (ConstantTimeEqual).
 	expectedForRequest func(*http.Request) (string, error)
 	// presented extracts the credential a request carries; it becomes
 	// authGate.presentedToken (nil there ⇒ the webTabAwareToken default).
@@ -171,10 +139,10 @@ type tcpListenerAuth struct {
 
 // livePosture makes a TCP listener read its auth + CORS posture from LIVE config
 // once per request (#2480 PR2) rather than baking the posture passed at bind time.
-// Only the daemon's own web + preview listeners set it; the agent-server passes
-// nil and keeps its fixed posture. It is how require_token / require_loopback_token
+// Only the daemon's own web listener sets it; the agent-server passes nil and
+// keeps its fixed posture. It is how require_token / require_loopback_token
 // / cors_allowed_origins take effect with no socket rebind — deliberately decoupled
-// from the listen_addr / preview_listen_addr rebind path, so a security tightening
+// from the listen_addr rebind path, so a security tightening
 // applies on the next request whether or not any rebind succeeded.
 type livePosture struct {
 	// snapshot returns the current global config. It is read EXACTLY ONCE per
@@ -194,7 +162,7 @@ type livePosture struct {
 	// a refusal can land while an OLDER generation is still draining after a
 	// normal rebind, so per-generation state cannot cover the hole — the freeze
 	// must reach every socket the kind is still serving (#5137). Nil for
-	// postures no refusal can retire (the preview origin, test stand-ins).
+	// postures no refusal can retire (test stand-ins).
 	freeze *postureFreeze
 	// seq is this generation's issuance order within its kind. A freeze covers
 	// exactly the generations issued before it (seq <= freeze.through), so a
@@ -203,37 +171,11 @@ type livePosture struct {
 	// the config it was serving when the refusal landed.
 	seq uint64
 	// policyFromConfig derives the gate's token/loopback posture from the snapshot
-	// (require_token / require_loopback_token) — the control-plane web listener. The
-	// preview listener leaves it false: its gate posture is the fixed strict zero
-	// value (previewListenerPolicy).
+	// (require_token / require_loopback_token) — the control-plane web listener.
 	policyFromConfig bool
 	// sandboxTokens admits per-session sandbox callback credentials (#2999). Set
-	// ONLY by the control-plane web listener: the preview origin carries no
-	// control plane, so a sandbox credential must never authenticate there.
+	// ONLY by the control-plane web listener.
 	sandboxTokens *sandboxTokenRegistry
-	// previewOrigin marks the web-tab preview listener, which carries no control
-	// plane and whose whole path space belongs to the previewed app. It is ONE flag
-	// because it is one fact, and three consequences follow from it (all in
-	// requestPosture.previewOrigin / servePosture):
-	//
-	//   - the cross-origin allow-list is forced EMPTY, ignoring cors_allowed_origins.
-	//     This is the load-bearing half of #1856's cross-tab isolation: per-tab
-	//     origins isolate a READ only while the browser refuses to expose one tab
-	//     origin's response to another, which it does only while no
-	//     Access-Control-Allow-Origin comes back. An operator sets
-	//     cors_allowed_origins to let a separately-hosted UI call the CONTROL API;
-	//     letting it reach the preview origin would hand tab A's dev-server JS a
-	//     readable response from tab B.
-	//   - the OPTIONS and /v1/auth-info shortcuts are withheld, so they cannot shadow
-	//     a previewed app's own route or method.
-	//   - a gate denial renders the framed notice instead of a JSON envelope.
-	//
-	// Zero value false keeps the control listener's behavior, and it is inert for the
-	// agent-server (static posture, no livePosture at all).
-	previewOrigin bool
-	// previewWarmingUp reports whether the daemon is still restoring, so a denial on
-	// the preview origin can render the RETRYING notice instead of the terminal one.
-	previewWarmingUp func() bool
 	// framedCORSRefused is told about a mirrored page's CORS request the gate
 	// itself answers without a grant (#8816); see requestPosture.framedCORSRefused.
 	framedCORSRefused func(*http.Request)
@@ -581,11 +523,9 @@ func (c *trackedConn) Close() error {
 // its zero value is the strict "token mandatory for everyone" posture. shell
 // selects whether the browser SPA rides along.
 //
-// addr is passed explicitly rather than read from cfg because the daemon binds
-// TWO listeners from one cfg: the control-plane web listener on cfg.ListenAddr
-// and the web-tab preview listener on cfg.PreviewListenAddr (#1856). cfg still
-// supplies the shared token file and CORS allow-list; only the bind target
-// differs.
+// addr is passed explicitly rather than read from cfg so a rebind can bind the
+// address it was asked for while cfg is mid-change; cfg still supplies the token
+// file and CORS allow-list.
 //
 // auth overrides the credential the gate enforces (see tcpListenerAuth); nil is
 // the file-backed daemon bearer token. It ensures the bearer token exists before
@@ -603,18 +543,16 @@ func startTCPListener(mux http.Handler, addr string, cfg *config.Config, policy 
 // conflating that path with tearing the server down through the returned handle.
 // hijacked, when non-nil, is the listener KIND's connTracker (see above): the
 // listener is wrapped so conns self-unregister, and ConnState reports each
-// hijack into it. Nil means no hijack tracking — the preview and agent-server
-// listeners have no policy retire that would ever need one.
+// hijack into it. Nil means no hijack tracking — the agent-server listener has no
+// policy retire that would ever need one.
 func startTCPListenerWithListen(mux http.Handler, addr string, cfg *config.Config, policy tokenGatePolicy, shell webShell, auth *tcpListenerAuth, live *livePosture, hijacked *connTracker, listen func(network, address string) (net.Listener, error)) (*tcpListenerHandle, tcpListenerInfo, error) {
 	var token string
 	var expectedToken func() (string, error)
 	var expectedForRequest func(*http.Request) (string, error)
 	var presentedToken func(*http.Request) string
 	if auth != nil {
-		// The preview listener authenticates a PER-TAB credential derived per request
-		// (HMAC over the sid/tid in the path); there is no single token to advertise,
-		// so the banner token stays empty and per-tab tokens are vended via
-		// /v1/preview-auth.
+		// A credential derived per request: there is no single token to advertise,
+		// so the banner token stays empty.
 		expectedForRequest = auth.expectedForRequest
 		presentedToken = auth.presented
 	} else {
@@ -639,7 +577,7 @@ func startTCPListenerWithListen(mux http.Handler, addr string, cfg *config.Confi
 		return nil, tcpListenerInfo{}, fmt.Errorf("bind TCP listener on %q: %w", addr, err)
 	}
 
-	// The auth + CORS posture. A live listener (the daemon's web/preview listeners,
+	// The auth + CORS posture. A live listener (the daemon's web listener,
 	// #2480 PR2) reads it from config ONCE per request, so require_token /
 	// require_loopback_token / cors_allowed_origins apply with no rebind; a static
 	// listener (the agent-server) bakes the posture passed at bind. boundLoopback is
@@ -668,20 +606,13 @@ func startTCPListenerWithListen(mux http.Handler, addr string, cfg *config.Confi
 				g.tokenDisabled = !c.RequireToken
 				g.loopbackExempt = boundLoopback && !c.RequireLoopbackToken
 			}
-			cors := c.CORSAllowedOrigins
-			if live.previewOrigin {
-				// The preview origin answers no cross-origin reader, ever — see previewOrigin.
-				cors = nil
-			}
-			return requestPosture{gate: g, cors: cors, allowedHosts: c.AllowedHosts,
+			return requestPosture{gate: g, cors: c.CORSAllowedOrigins, allowedHosts: c.AllowedHosts,
 				// Every TCP listener refuses cross-site browser requests to its
-				// control plane except the preview origin, whose whole path space
-				// belongs to the previewed app (crosssite.go).
-				refuseCrossSite: !live.previewOrigin,
+				// control plane (crosssite.go).
+				refuseCrossSite: true,
 				// The control listener's clients all declare JSON, the web client's
 				// bodyless calls included, so it refuses a bodyless request without one.
-				strictBodies:  live.policyFromConfig,
-				previewOrigin: live.previewOrigin, previewWarmingUp: live.previewWarmingUp,
+				strictBodies:      live.policyFromConfig,
 				framedCORSRefused: live.framedCORSRefused}
 		}
 		handler = withLivePosture(mux, build)
@@ -714,8 +645,6 @@ func startTCPListenerWithListen(mux http.Handler, addr string, cfg *config.Confi
 	//   - withWebShell, the control plane, answers only Hosts that name this daemon:
 	//     localhost and loopback IPs, the bind address's own host, the address the
 	//     client reached, and network.allowed_hosts — read with the live posture.
-	//   - previewShell keeps its own stricter rule: previewShellHandler serves only
-	//     af-minted *.localhost labels and 404s every other Host before the gate.
 	//   - withoutWebShell (the agent-server) has none: its token is mandatory for
 	//     every peer and it serves a browser nothing without one.
 	switch shell {
@@ -729,8 +658,6 @@ func startTCPListenerWithListen(mux http.Handler, addr string, cfg *config.Confi
 			allowed := cfg.AllowedHosts
 			handler = withHostGuard(handler, label, listenHost, func() []string { return allowed })
 		}
-	case previewShell:
-		handler = previewShellHandler(handler)
 	default: // withoutWebShell — the agent-server
 		handler = noWebShellHandler(handler, noWebShellMessage)
 	}

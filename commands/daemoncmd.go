@@ -314,16 +314,6 @@ func printDaemonStatusHuman(cmd *cobra.Command, info daemonStatusInfo) {
 				fmt.Fprintf(w, "    web UI:       not served at http://%s — %s\n", info.Listeners.TCPListenAddr, daemon.WebListenerRemedy)
 			}
 		}
-		// The web-tab preview listener (#1856). Only printed when configured, so an
-		// operator who never set network.preview_listen_addr sees no extra line.
-		switch {
-		case !info.Listeners.PreviewConfigured:
-			// network.preview_listen_addr unset: omit the line entirely (the common case).
-		case info.Listeners.PreviewBound:
-			fmt.Fprintf(w, "  preview listen: %s (bound)\n", info.Listeners.PreviewBoundAddr)
-		default:
-			fmt.Fprintf(w, "  preview listen: %s (%s)\n", info.Listeners.PreviewListenAddr, notBoundNote(info.Listeners.PreviewBindError, info.Listeners.BindRetrying))
-		}
 	}
 	fmt.Fprintf(w, "  control socket: %s (%s)\n", info.ControlSocket, presence(info.ControlSocketFile))
 	if info.HTTPSocket != "" {

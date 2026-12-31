@@ -60,6 +60,7 @@ func parseConfigJSON(data []byte, prettyConfigPath string, warnRootAgents, warnS
 		warnLegacyConfigAliases(metadata.shape, prettyConfigPath, FormatJSON)
 		normalizeTabOriginPortsPresence(config, metadata.shape)
 	}
+	warnRetiredPreviewListenAddr(config, "config file "+prettyConfigPath)
 
 	// Warn about keys the frozen reader ignores so they are not silently lost
 	// on conversion. The [keys] keymap gets a specific message (it is a real,
@@ -133,6 +134,7 @@ func parseConfigTOML(data []byte, prettyConfigPath string) (*Config, error) {
 		warnRemovedRootAgent(metadata.shape, "config file "+prettyConfigPath)
 		warnLegacyConfigAliases(metadata.shape, prettyConfigPath, FormatTOML)
 	}
+	warnRetiredPreviewListenAddr(config, "config file "+prettyConfigPath)
 	warnUnknownTomlKeys(decodedData, prettyConfigPath)
 
 	return validateConfig(config, prettyConfigPath, true)
