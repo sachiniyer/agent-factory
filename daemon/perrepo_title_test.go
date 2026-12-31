@@ -559,7 +559,7 @@ func TestNextAvailableTitlePropagatesFatalHookCheckError(t *testing.T) {
 	}
 
 	manager.mu.Lock()
-	got, err := manager.nextAvailableTitleLocked(repoB.ID, repoB.Root, "base", "claude", runtimeNamespaceRemoteHook, nil, false)
+	got, err := manager.nextAvailableTitleLocked(repoB.ID, repoB.Root, "base", "claude", runtimeNamespaceRemoteHook, nil, false, nil)
 	manager.mu.Unlock()
 
 	if err == nil {
