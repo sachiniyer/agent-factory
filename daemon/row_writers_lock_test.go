@@ -2,11 +2,14 @@ package daemon
 
 import (
 	"encoding/json"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -77,4 +80,44 @@ func TestHandoffCheckpointRereadsParentUnderLock(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &rows))
 	require.Len(t, rows, 1)
 	require.Equal(t, "grandparent", rows[0].ParentID, "the write must carry the link read under the lock")
+}
+
+// CloseTab's settled write is the other link read again under the lock. The
+// kill's re-point lands during the teardown, after the commit, and the settled
+// write must hold the lock and keep it.
+func TestCloseTabSettledWriteUnderLock(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	repoPath := setupControlRepo(t)
+	repo, err := config.RepoFromPath(repoPath)
+	require.NoError(t, err)
+	manager, err := NewManager(config.DefaultConfig())
+	require.NoError(t, err)
+
+	const title = "closerowlock"
+	agentName := "af_" + title + "_agent"
+	mockExec, _ := unkillableTabExec(map[string]bool{agentName: true}, nil)
+	var inst *session.Instance
+	run := mockExec.RunFunc
+	mockExec.RunFunc = func(cmd *exec.Cmd) error {
+		if strings.Contains(cmd.String(), "kill-session") && strings.Contains(cmd.String(), agentName+"__btop") {
+			inst.SetParentID("grandparent")
+		}
+		return run(cmd)
+	}
+	inst = startedLocalTabInstanceWithExec(t, manager, repo.ID, repoPath, title, agentName, mockExec)
+	inst.SetParentID("killed-parent")
+	created, err := manager.CreateTab(CreateTabRequest{Title: title, RepoID: repo.ID, Command: "btop -t"})
+	require.NoError(t, err)
+	held := rowLockHeldAtWrite(t, manager, repo.ID, title)
+
+	_, err = manager.closeTabRequestedBy(CloseTabRequest{Title: title, RepoID: repo.ID, TabID: created.ID}, "internal daemon caller")
+	require.NoError(t, err)
+
+	// The staged write runs under instance.mu, so it stays outside the lock;
+	// the settled write is the second and last.
+	require.Len(t, *held, 2, "a confirmed close writes the staged and the settled row")
+	require.True(t, (*held)[1], "the settled write must hold the row-write lock")
+	data := persistedInstance(t, repo.ID)
+	require.Empty(t, data.PendingTabCleanup, "precondition: the settled write landed")
+	require.Equal(t, "grandparent", data.ParentID, "the settled write must keep the re-pointed link")
 }
