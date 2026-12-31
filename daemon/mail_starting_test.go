@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -40,8 +42,27 @@ func TestMailSend_PendingCreateIsRefusedAsStartingAndQueuesNothing(t *testing.T)
 	assert.Contains(t, err.Error(), "Send again in a minute")
 	assert.NotContains(t, err.Error(), MailUnknownRecipientLead)
 	assert.Equal(t, http.StatusConflict, mailHTTPStatus(t, err))
-	var ask AskQuestionResponse
-	err = f.cs.askQuestion(AskQuestionRequest{SessionID: f.me.ID, To: "newbie", Question: "q?"}, &ask)
+
+	// Every kind of send reaches the recipient check: each request is first
+	// delivered to a live peer, so its own shape is valid, and the same
+	// request to the pending title is then refused as starting.
+	question := json.RawMessage(`{"question":"q?","options":[{"label":"a"}]}`)
+	for _, typ := range mail.AllTypes {
+		req := SendMailRequest{SessionID: f.me.ID, To: "peer", Type: string(typ), Body: "b"}
+		if typ == mail.TypeQuestion {
+			req.Payload = question
+		}
+		f.send(t, req)
+		req.To = "newbie"
+		err := f.sendErr(t, req)
+		require.Error(t, err, typ)
+		assert.Contains(t, err.Error(), MailStartingRecipientLead, typ)
+	}
+	ask := AskQuestionRequest{SessionID: f.me.ID, To: "peer", Question: "q?", Options: askOptions("a")}
+	f.ask(t, ask)
+	ask.To = "newbie"
+	var askResp AskQuestionResponse
+	err = f.cs.askQuestion(ask, &askResp)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), MailStartingRecipientLead)
 	assert.Empty(t, f.mailTo(t, f.repoA, "newbie"), "a refused send queues nothing")
