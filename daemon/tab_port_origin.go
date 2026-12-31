@@ -610,3 +610,49 @@ func (m *Manager) tabOriginPoolBindCheck(spec string) (warning string, none bool
 	return fmt.Sprintf("network.tab_origin_ports: %d of %d ports cannot be bound on loopback right now, so %s: %s",
 		len(bad), len(pool), what, strings.Join(bad, ", ")), none
 }
+
+// liveVSCodeTab returns the stable id of any live VS Code tab in sessionID. There is
+// one editor per session, so every vscode tab addresses the same code-server and any
+// of them will do: a session's editor port must not depend on one particular tab
+// still existing.
+func (m *Manager) liveVSCodeTab(sessionID string) (string, bool) {
+	if !m.Ready() {
+		return "", false
+	}
+	// The restored map: this runs on EVERY editor sub-resource request, and
+	// resolveStreamSession's miss path reads session state off disk. A miss here
+	// means the session is gone, which is an answer, not a reason to go looking on
+	// disk (#2948).
+	instance := m.trackedStreamSession(sessionID)
+	if instance == nil {
+		return "", false
+	}
+	for _, tab := range instance.GetTabs() {
+		if tab.Kind == session.TabKindVSCode && tab.ID != "" {
+			return tab.ID, true
+		}
+	}
+	return "", false
+}
+
+// stripAfCredentialQuery redirects to the same URL with every af credential query
+// param removed, and reports whether it wrote that redirect. It is
+// cleanBootstrapToken's scrub half WITHOUT the cookie half: a pool port's
+// credential is its key cookie, so a param found here is a leftover (a pasted or
+// bookmarked URL) to be removed, never one to be stored.
+func stripAfCredentialQuery(w http.ResponseWriter, r *http.Request) bool {
+	clean := r.URL.RawQuery
+	for _, p := range afCredentialQueryParams {
+		clean = stripRawQueryParam(clean, p)
+	}
+	if clean == r.URL.RawQuery {
+		return false
+	}
+	cleanURL := *r.URL
+	cleanURL.RawQuery = clean
+	cleanURL.ForceQuery = false
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	http.Redirect(w, r, cleanURL.RequestURI(), http.StatusTemporaryRedirect)
+	return true
+}

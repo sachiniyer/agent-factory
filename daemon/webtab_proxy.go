@@ -410,6 +410,14 @@ func cleanWebTabTokenBootstrap(w http.ResponseWriter, r *http.Request) bool {
 // on — see cleanBootstrapToken. This is the webtab_url.go rule ("the STRIPPED set
 // must cover everything the AUTH GATE would ACCEPT") applied to the redirect URL,
 // which is the surface #2400 is actually about.
+// previewTokenCookie and previewTokenQueryParam are the RETIRED preview-credential
+// transports (#1856 step 3a). Nothing mints or accepts either any more, but both
+// names are still scrubbed from anything travelling toward a previewed dev server:
+// an upgraded browser can still hold one, and the rule is "strip everything any af
+// gate has ever accepted".
+const previewTokenCookie = "af_preview_token"     //nolint:gosec // cookie name, not a credential
+const previewTokenQueryParam = "af_preview_token" //nolint:gosec // query-param name, not a credential
+
 var afCredentialQueryParams = []string{webtabTokenQueryParam, previewTokenQueryParam}
 
 // cleanBootstrapToken is the #2400 clean-before-render primitive, shared by the

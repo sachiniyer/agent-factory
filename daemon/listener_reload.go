@@ -12,14 +12,13 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 )
 
-// webListeners owns the daemon's two restartable TCP listeners — the control-plane
-// web listener (network.listen_addr) and the web-tab preview listener (network.preview_listen_addr)
-// — so #2480 PR2 can apply a network.listen_addr / network.preview_listen_addr change in place
-// without a daemon restart. It is the ONE bind path: startHTTPServer does the
+// webListeners owns the daemon's restartable control-plane web listener
+// (network.listen_addr), so #2480 PR2 can apply a network.listen_addr change in
+// place without a daemon restart. It is the ONE bind path: startHTTPServer does the
 // initial bind through it, and ApplyConfig's reconcile does the rebinds, so the
 // two can never drift.
 //
-// It handles ONLY the two socket keys. The auth/CORS keys
+// It handles ONLY the socket key. The auth/CORS keys
 // (network.require_token / network.require_loopback_token / network.cors_allowed_origins) read live config
 // per request (livePosture) and never rebind. Two reasons, and the first is a
 // CONSTRAINT — much harder for a future refactor to argue away than a preference:
@@ -44,13 +43,7 @@ type webListeners struct {
 	retryStop chan struct{}
 	// webMux is the shared control-plane mux (also served on the unix socket).
 	webMux http.Handler
-	// previewMux is the web-tab preview listener's OWN mux: one catch-all route that
-	// resolves a tab from the request's per-tab host label and proxies it (#1856). It
-	// is deliberately NOT webMux — the preview origin serves previews only and never
-	// the control API — and it is built once, like webMux, so a rebind cannot hand the
-	// two listeners different handler graphs.
-	previewMux http.Handler
-	// listenTCP is the bind boundary for both restartable listeners. Keeping it
+	// listenTCP is the bind boundary for the restartable listener. Keeping it
 	// on the owner lets lifecycle tests distinguish an underlying listener death
 	// from the owner's server-close path while exercising the real HTTP server.
 	listenTCP func(network, address string) (net.Listener, error)
@@ -104,18 +97,12 @@ type webListeners struct {
 	// the handle remains the owner of the accepted connections.
 	webGen uint64
 
-	previewHandle     *tcpListenerHandle
-	previewConfigAddr string
-	previewBoundAddr  string
-	previewGen        uint64
-
 	// webTracker tracks the control listener's hijacked (WebSocket) conns
 	// across ALL generations. Per-generation it would be a lie: a rebind
 	// retires the old handle while its hijacked streams stay open by design,
 	// so a refusal arriving generations later must reach every conn the kind
 	// is still serving — the retired generations' included. Severs are called
-	// only from the policy-retire paths; the preview listener has none, so it
-	// gets no tracker.
+	// only from the policy-retire paths.
 	webTracker *connTracker
 
 	// webFreeze is the control listener's postureFreeze — kind-scoped for the
@@ -124,8 +111,7 @@ type webListeners struct {
 	// rebind, not just the handle bound right now (#5137 review). postureSeq
 	// issues each control generation its order: the freeze pins every seq up
 	// to the latest issued, and a listener bound after the refusal reads live
-	// because its seq clears the pin's `through`. The preview listener keeps
-	// no freeze — its posture is fixed and no refusal retires it.
+	// because its seq clears the pin's `through`.
 	webFreeze  postureFreeze
 	postureSeq uint64
 	// boundSeq is the seq of the generation currently bound (webHandle), set at
@@ -151,20 +137,20 @@ type webListeners struct {
 
 // newWebListeners builds the manager (never binds — startHTTPServer's initial
 // bind and ApplyConfig's rebinds both go through reconcileFromLocked/bind* below).
-func newWebListeners(manager *Manager, webMux, previewMux http.Handler) *webListeners {
+func newWebListeners(manager *Manager, webMux http.Handler) *webListeners {
 	listenTCP := net.Listen
 	if manager.listenTCP != nil {
 		listenTCP = manager.listenTCP
 	}
-	return &webListeners{manager: manager, webMux: webMux, previewMux: previewMux, listenTCP: listenTCP, webTracker: newConnTracker()}
+	return &webListeners{manager: manager, webMux: webMux, listenTCP: listenTCP, webTracker: newConnTracker()}
 }
 
-// reconcile brings the two socket listeners in line with newCfg, rebinding only
-// the one whose CONFIG address changed (bind-new-before-close, with a
+// reconcile brings the socket listener in line with newCfg, rebinding it only
+// when its CONFIG address changed (bind-new-before-close, with a
 // release-then-bind fallback for the same-port overlap shape of #5140). It never
 // touches the auth/CORS posture — that is live-read per request. It returns the
-// socket keys whose rebind FAILED (the current listener is left serving for each)
-// and the joined error naming each address and reason, so a save surface can
+// socket key if its rebind FAILED (the current listener is left serving) and the
+// error naming the address and reason, so a save surface can
 // report the change as deferred rather than silently dropping it.
 func (wl *webListeners) reconcile(newCfg *config.Config) (failed []string, err error) {
 	wl.mu.Lock()
@@ -190,7 +176,7 @@ func (wl *webListeners) reconcile(newCfg *config.Config) (failed []string, err e
 		}
 		return wl.manager.lifecycle.snapshot().listeners
 	}()
-	var webErr, previewErr error
+	var webErr error
 	// #5137: a non-loopback listen_addr with the token off and no explicit
 	// allow_unauthenticated_network opt-in is a posture the daemon REFUSES to
 	// bind. The refusal is checked before the address-change test, not as an
@@ -211,39 +197,6 @@ func (wl *webListeners) reconcile(newCfg *config.Config) (failed []string, err e
 		(newCfg.ListenAddr == "" && wl.webHandle != nil) ||
 		(newCfg.ListenAddr == "" && lcfg.TCPConfigured) {
 		webErr = wl.bindWebLocked(newCfg.ListenAddr)
-	}
-	if newCfg.PreviewListenAddr != wl.previewConfigAddr ||
-		(newCfg.PreviewListenAddr == "" && wl.previewHandle != nil) ||
-		(newCfg.PreviewListenAddr == "" && lcfg.PreviewConfigured) {
-		previewErr = wl.bindPreviewLocked(newCfg.PreviewListenAddr)
-	}
-	// A bind the gate declined for SIBLING overlap was decided against the
-	// sibling's OLD bound address — and this same apply may have just moved or
-	// torn the sibling down. Retry each declined bind once now that both steps
-	// have run: a sibling that left the port frees the blocker entirely.
-	//
-	// The exception is the TWO-WAY swap: when BOTH binds came back
-	// sibling-declined, each request names the address the other listener is
-	// holding, so no single release frees a port and plain retries repeat the
-	// same conflict forever. If the two requests can coexist — the swap shape —
-	// retire both listeners and bind each in turn; a bind that still fails
-	// rolls that listener back to the address it just left, the same rollback
-	// the single-listener release path runs. When the requests OVERLAP each
-	// other (both sides asked for the same wildcard, say) the mutual decline is
-	// not a swap at all — releasing both would strand one listener — so the
-	// errors stand and both changes report deferred with both handles intact.
-	var sb siblingBlockedError
-	webSB := errors.As(webErr, &sb)
-	previewSB := errors.As(previewErr, &sb)
-	if webSB && previewSB && listenRequestsCoexist(listenErrAddr(webErr, newCfg.ListenAddr), listenErrAddr(previewErr, newCfg.PreviewListenAddr)) {
-		webErr, previewErr = wl.swapWebPreviewLocked(newCfg)
-	} else {
-		if webSB {
-			webErr = wl.bindWebLocked(newCfg.ListenAddr)
-		}
-		if previewSB {
-			previewErr = wl.bindPreviewLocked(newCfg.PreviewListenAddr)
-		}
 	}
 	// Settle judgement: a generation still BOUND once the apply's listener
 	// outcome is known returns to the live read — the freeze exists to carry
@@ -268,18 +221,11 @@ func (wl *webListeners) reconcile(newCfg *config.Config) (failed []string, err e
 	}
 	// What `af daemon status` shows for a listener that is not accepting: the
 	// failure while it is failing, cleared once it binds or is configured off.
-	wl.recordBindError(true, webErr)
-	wl.recordBindError(false, previewErr)
-	var errs []error
+	wl.recordBindError(webErr)
 	if webErr != nil {
-		errs = append(errs, webErr)
-		failed = append(failed, "network.listen_addr")
+		return []string{"network.listen_addr"}, webErr
 	}
-	if previewErr != nil {
-		errs = append(errs, previewErr)
-		failed = append(failed, "network.preview_listen_addr")
-	}
-	return failed, errors.Join(errs...)
+	return nil, nil
 }
 
 // retireWebBeforePostureSwap enforces the #5137 refusal BEFORE ApplyConfig's
@@ -533,30 +479,20 @@ func (wl *webListeners) bindWebLocked(addr string) error {
 		// listener for a conflict it did not cause. The comparison runs on
 		// webBoundAddr — the RESOLVED address — so a ":0" config measures
 		// against the port the kernel actually chose.
-		//
-		// The SIBLING is checked independently: a request overlapping the
-		// preview listener's bound address cannot be fixed by releasing ours —
-		// whether or not ours overlaps too — but this same apply may move or
-		// tear the sibling down, so it is marked for reconcile's one retry
-		// rather than settled here.
+
 		if errors.Is(err, syscall.EADDRINUSE) {
 			req := listenErrAddr(err, addr)
 			// Whose socket is the conflict? A live af daemon of ANOTHER
 			// home holding the port is a takeover in waiting: our retry
 			// loop would win the bind the moment that daemon's restart
 			// releases it (#6858). The check runs FIRST: a wildcard
-			// request can be co-blocked by the preview sibling AND a
-			// foreign socket, or by our own listener AND one — deferring
-			// for the sibling or releasing ours fixes neither, and the
-			// refusal must latch regardless. A foreign refusal is the
-			// terminal answer here; every non-foreign conflict —
-			// sibling-only, own-only, a third-party squatter, anything
-			// unprovable — falls through to the paths below unchanged.
+			// request can be co-blocked by our own listener AND a foreign
+			// socket — releasing ours fixes nothing, and the refusal must
+			// latch regardless. A foreign refusal is the terminal answer
+			// here; every non-foreign conflict — own-only, a third-party
+			// squatter, anything unprovable — falls through unchanged.
 			if refusal, latch := foreignHolderRefusal(req); refusal != "" {
 				return wl.refuseOrKeepLocked(addr, refusal, latch)
-			}
-			if wl.previewBoundAddr != "" && boundListenerBlocks(wl.previewBoundAddr, req) {
-				return siblingBlockedError{fmt.Errorf("apply network.listen_addr %q: %w — daemon still serving on %s", addr, err, servingOn(wl.webConfigAddr))}
 			}
 			if wl.webHandle != nil && boundListenerBlocks(wl.webBoundAddr, req) {
 				return wl.rebindWebSamePortLocked(addr, policy, notice)
@@ -763,146 +699,11 @@ func (wl *webListeners) refuseWebLocked(addr, refusal string) {
 	log.ErrorLog.Printf("%s", refusal)
 }
 
-// bindPreviewLocked is bindWebLocked for the web-tab preview listener: same
-// bind-new-before-close discipline (and the same #5140 release-then-bind escape
-// for a same-port overlap), its own mux (previewMux), its own per-tab
-// credential (previewOriginAuth), its own always-strict gate posture, and the
-// previewOrigin posture — a forced-empty CORS allow-list (the cross-tab read
-// isolation #1856 rests on), no control-plane path/method shortcuts, and framed
-// denials. Caller holds wl.mu.
-func (wl *webListeners) bindPreviewLocked(addr string) error {
-	if addr == "" {
-		if wl.previewHandle != nil {
-			wl.previewHandle.retire()
-			wl.previewHandle = nil
-			if wl.manager.lifecycle != nil {
-				// Clear bound first, then configured, for the same reason as the
-				// control listener's opt-out: a concurrent snapshot reader must
-				// never see PreviewConfigured=true while PreviewBound=false as a
-				// stable post-apply state. The death closure below clears the
-				// bound half only; this additionally clears the configured half
-				// because the operator set network.preview_listen_addr to "".
-				wl.manager.lifecycle.clearPreviewBound()
-			}
-		}
-		// Clear the lifecycle configured half unconditionally when addr=="", even
-		// when previewHandle is nil. A failed initial bind leaves previewHandle==nil
-		// but the lifecycle still holds the boot-time address as
-		// PreviewConfigured=true / PreviewListenAddr=<addr>. Clearing here ensures
-		// the operator's disable intent is reflected in status regardless of
-		// whether the initial bind ever succeeded.
-		if wl.manager.lifecycle != nil {
-			wl.manager.lifecycle.setPreviewConfigured("")
-		}
-		wl.previewConfigAddr = ""
-		wl.previewBoundAddr = ""
-		return nil
-	}
-	cfg := wl.manager.Config()
-	notice := config.PreviewListenerExposureNotice(cfg)
-	handle, info, err := wl.previewBind(addr)
-	if err != nil {
-		// Same #5140 gate as the control listener, symmetric in both directions:
-		// a request overlapping the CONTROL listener's bound address is marked
-		// for reconcile's post-sibling retry whether or not ours overlaps too,
-		// and release-then-bind runs only when the conflict could be ours alone.
-		if errors.Is(err, syscall.EADDRINUSE) {
-			req := listenErrAddr(err, addr)
-			if wl.webBoundAddr != "" && boundListenerBlocks(wl.webBoundAddr, req) {
-				return siblingBlockedError{fmt.Errorf("apply network.preview_listen_addr %q: %w — daemon still serving preview on %s", addr, err, servingOn(wl.previewConfigAddr))}
-			}
-			if wl.previewHandle != nil && boundListenerBlocks(wl.previewBoundAddr, req) {
-				return wl.rebindPreviewSamePortLocked(addr, notice)
-			}
-		}
-		return fmt.Errorf("apply network.preview_listen_addr %q: %w — daemon still serving preview on %s", addr, err, servingOn(wl.previewConfigAddr))
-	}
-	wl.adoptPreviewListenerLocked(addr, handle, info)
-	announcePreviewListenerLocked(info.Addr, notice)
-	return nil
-}
-
-// previewBind is webBind for the preview listener: one
-// startTCPListenerWithListen on the preview mux under the current config —
-// previewOrigin posture and per-tab credential included. Caller holds wl.mu.
-func (wl *webListeners) previewBind(bindAddr string) (*tcpListenerHandle, tcpListenerInfo, error) {
-	cfg := wl.manager.Config()
-	return startTCPListenerWithListen(wl.previewMux, bindAddr, cfg, previewListenerPolicy(cfg), previewShell, previewOriginAuth(wl.manager),
-		&livePosture{snapshot: wl.manager.Config, policyFromConfig: false, previewOrigin: true,
-			previewWarmingUp: func() bool { return !wl.manager.Ready() }}, nil, wl.listenTCP)
-}
-
-// adoptPreviewListenerLocked is adoptWebListenerLocked for the preview
-// listener: swap the handle and addresses in, advance the generation, update
-// the lifecycle bound state, start the done-watcher, and retire the superseded
-// listener when one is still held. Caller holds wl.mu.
-func (wl *webListeners) adoptPreviewListenerLocked(addr string, handle *tcpListenerHandle, info tcpListenerInfo) {
-	old := wl.previewHandle
-	wl.previewHandle = handle
-	wl.previewConfigAddr = addr
-	wl.previewBoundAddr = info.Addr
-	wl.previewGen++
-	gen := wl.previewGen
-	if wl.manager.lifecycle != nil {
-		// Configured before bound, same ordering rationale as the control
-		// listener: a concurrent snapshot reader must not see PreviewConfigured=false
-		// while PreviewBound=true. setPreviewConfigured takes the configured address;
-		// setPreviewBound takes the kernel-resolved concrete address.
-		wl.manager.lifecycle.setPreviewConfigured(addr)
-		wl.manager.lifecycle.setPreviewBound(info.Addr)
-	}
-	go func() {
-		<-info.done
-		wl.mu.Lock()
-		if wl.previewGen == gen {
-			if wl.manager.lifecycle != nil {
-				wl.manager.lifecycle.clearPreviewBound()
-			}
-			if info.closeRequested() {
-				wl.previewHandle = nil
-			}
-			wl.previewConfigAddr = ""
-			wl.previewBoundAddr = ""
-		}
-		wl.mu.Unlock()
-	}()
-	if old != nil {
-		// Retired, not closed, for the same reason and by the same rule as the
-		// control listener above (#3722). The preview listener is not the one a
-		// config write arrives on, so nothing here severs its own reply — the two
-		// paths are kept identical because a listener-lifetime rule that holds on
-		// one of a pair and not the other is how this file got its scars (#3012):
-		// whichever path is the exception is the one a later change reasons from.
-		old.retire()
-	}
-}
-
-// announcePreviewListenerLocked logs the preview listener's bind banner — the
-// per-tab origin notice, plus the exposure warning when configured. Skipped on
-// a rollback, like the control listener's announce: nothing moved.
-func announcePreviewListenerLocked(boundAddr string, notice string) {
-	log.InfoLog.Printf("%s", previewOriginBanner(boundAddr))
-	if notice != "" {
-		log.WarningLog.Printf("%s", notice)
-	}
-}
-
-// previewConfigAddress returns the CONFIG address that produced the preview listener
-// currently serving — not the one config merely asks for. The two diverge exactly
-// when a live rebind FAILED: ApplyConfig has already swapped the requested config in
-// while reconcile left the previous listener accepting, so a decision made from
-// config would describe a listener that does not exist. "" when nothing is bound.
-func (wl *webListeners) previewConfigAddress() string {
-	wl.mu.Lock()
-	defer wl.mu.Unlock()
-	return wl.previewConfigAddr
-}
-
-// webConfigAddress is previewConfigAddress for the control-plane listener: the
-// CONFIG address that produced the listener currently accepting, not the one
-// config merely asks for. Same divergence, same cause — a live rebind that failed
-// leaves the old listener serving while ApplyConfig has already stored the new
-// address. "" when nothing is bound.
+// webConfigAddress returns the CONFIG address that produced the control-plane
+// listener currently accepting, not the one config merely asks for. The two
+// diverge exactly when a live rebind FAILED: ApplyConfig has already stored the
+// new address while reconcile left the old listener serving. "" when nothing is
+// bound.
 func (wl *webListeners) webConfigAddress() string {
 	wl.mu.Lock()
 	defer wl.mu.Unlock()
@@ -929,8 +730,6 @@ func (wl *webListeners) listenerAddress(key string) string {
 	switch config.CanonicalConfigKey(key) {
 	case "network.listen_addr":
 		return wl.webBoundAddr
-	case "network.preview_listen_addr":
-		return wl.previewBoundAddr
 	default:
 		return ""
 	}
@@ -946,8 +745,7 @@ func (m *Manager) ListenerAddress(key string) string {
 	return m.webListeners.listenerAddress(key)
 }
 
-// close tears down both listeners (daemon shutdown). Errors are joined so one
-// listener's close failure does not hide the other's.
+// close tears down the listener (daemon shutdown).
 //
 // This is the one caller that still closes IMMEDIATELY rather than retiring
 // (#3722). Retirement exists so a listener the daemon is replacing can still
@@ -962,16 +760,12 @@ func (wl *webListeners) close() error {
 		close(wl.retryStop)
 		wl.retryStop = nil
 	}
-	var errs []error
+	var err error
 	if wl.webHandle != nil {
-		errs = append(errs, wl.webHandle.close())
+		err = wl.webHandle.close()
 		wl.webHandle = nil
 	}
-	if wl.previewHandle != nil {
-		errs = append(errs, wl.previewHandle.close())
-		wl.previewHandle = nil
-	}
-	return errors.Join(errs...)
+	return err
 }
 
 // servingOn renders the address a failed rebind fell back to, for the error the

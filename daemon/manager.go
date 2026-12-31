@@ -33,7 +33,7 @@ type Manager struct {
 	// deliberately do NOT hot-reload: branch_prefix (the title-reservation
 	// helpers). The network listener keys used
 	// to read it too; #2480 PR2 made them applied-live (livePosture per
-	// request; listen_addr/preview_listen_addr rebind in place). Everything
+	// request; listen_addr rebinds in place). Everything
 	// hot-reloadable reads live via
 	// Config() instead.
 	cfg *config.Config
@@ -62,9 +62,9 @@ type Manager struct {
 	// send, so a burst of applies collapses to one reset and ApplyConfig never
 	// blocks on the poll loop.
 	pollReloadCh chan struct{}
-	// webListeners owns the restartable web + preview TCP listeners (#2480 PR2), so
-	// ApplyConfig can rebind them in place for a listen_addr / preview_listen_addr
-	// change (bind-new-before-close). Nil on a manager built without startHTTPServer
+	// webListeners owns the restartable web TCP listener (#2480 PR2), so
+	// ApplyConfig can rebind it in place for a listen_addr change
+	// (bind-new-before-close). Nil on a manager built without startHTTPServer
 	// (many tests); ApplyConfig's reconcile is a no-op then. The auth/CORS keys do
 	// NOT go through here — their handlers read live config per request.
 	webListeners *webListeners
@@ -92,28 +92,6 @@ type Manager struct {
 	// rather than being closed (#8460); nil while bound or never bound. It is
 	// the reason the picker and the refused mint report.
 	sandboxEndpointDeath atomic.Pointer[string]
-
-	// previewOrigins maps a minted editor host label back to its tab. The label is a
-	// one-way HMAC, so this is the only direction that exists: the daemon can compute
-	// a session's label, never read a label back into a session. Populated by
-	// /v1/preview-auth and read by the preview listener's gate and proxy. Its own
-	// mutex, deliberately: the gate must resolve a request without ever touching a
-	// session lock (#1878's "the proxy must not do the restore's job").
-	previewOrigins *previewOriginRegistry
-
-	// editorOriginSecret is the PERSISTED HMAC key behind a session's VS Code origin
-	// (#2743). Persisted because an editor's workbench state (layout, opened editors, terminal
-	// history) lives in origin-scoped browser IndexedDB, so its origin must be the
-	// same name after a daemon restart or that state is silently destroyed. Empty
-	// when it could not be loaded, which withholds editor origins rather than
-	// promising a stable one it cannot keep. Immutable after construction.
-	editorOriginSecret string
-
-	// editorLabels indexes editor host labels back to their sessions so an unknown
-	// preview host is an O(1) rejection. Any peer that can dial the preview listener
-	// can invent correctly-shaped hosts without a credential, so the miss path must
-	// not do per-session work (#2743 review).
-	editorLabels *editorLabelIndex
 
 	// editorPorts serves per-session editor origins to remote viewers from the
 	// network.tab_origin_ports pool (W5.2); see editor_port_origin.go.

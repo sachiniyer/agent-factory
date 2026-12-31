@@ -58,22 +58,13 @@ type DaemonListenerStatus struct {
 	// the same three fixes. A bound listener can never carry one: setTCPBound
 	// clears it.
 	TCPRefusalReason string `json:"tcp_refusal_reason,omitempty"`
-	// Preview* mirror the TCP* fields for the web-tab preview listener (#1856),
-	// the second TCP listener bound from preview_listen_addr. PreviewConfigured is
-	// whether preview_listen_addr is set; PreviewBound / PreviewBoundAddr report
-	// whether it actually bound and on which concrete address.
-	PreviewConfigured bool   `json:"preview_configured"`
-	PreviewBound      bool   `json:"preview_bound"`
-	PreviewListenAddr string `json:"preview_listen_addr,omitempty"`
-	PreviewBoundAddr  string `json:"preview_bound_addr,omitempty"`
-	// TCPBindError / PreviewBindError carry the last bind failure while that
-	// listener is not accepting, and BindRetrying says the daemon is still
+	// TCPBindError carries the last bind failure while the TCP listener is not
+	// accepting, and BindRetrying says the daemon is still
 	// retrying it in the background (#5571 W9.9), so `af daemon status` shows a
 	// listener that lost a startup race (a tailnet IP not yet assigned) as
 	// pending rather than silently absent.
-	TCPBindError     string `json:"tcp_bind_error,omitempty"`
-	PreviewBindError string `json:"preview_bind_error,omitempty"`
-	BindRetrying     bool   `json:"bind_retrying,omitempty"`
+	TCPBindError string `json:"tcp_bind_error,omitempty"`
+	BindRetrying bool   `json:"bind_retrying,omitempty"`
 }
 
 type daemonLifecycleSnapshot struct {
@@ -166,7 +157,7 @@ func (l *daemonLifecycle) stopClock() *stopClock {
 
 const daemonBootIDBytes = 16
 
-func newDaemonLifecycle(transactionID, tcpListenAddr, previewListenAddr string) (*daemonLifecycle, error) {
+func newDaemonLifecycle(transactionID, tcpListenAddr string) (*daemonLifecycle, error) {
 	if transactionID != "" && strings.TrimSpace(transactionID) == "" {
 		return nil, fmt.Errorf("upgrade transaction ID cannot be blank")
 	}
@@ -179,10 +170,8 @@ func newDaemonLifecycle(transactionID, tcpListenAddr, previewListenAddr string) 
 		transactionID: transactionID,
 		phase:         DaemonPhaseWarming,
 		listeners: DaemonListenerStatus{
-			TCPConfigured:     tcpListenAddr != "",
-			TCPListenAddr:     tcpListenAddr,
-			PreviewConfigured: previewListenAddr != "",
-			PreviewListenAddr: previewListenAddr,
+			TCPConfigured: tcpListenAddr != "",
+			TCPListenAddr: tcpListenAddr,
 		},
 	}
 	return lifecycle, nil
@@ -460,23 +449,10 @@ func (l *daemonLifecycle) setTCPConfigured(addr string) {
 	l.listeners.TCPRefusalReason = ""
 }
 
-func (l *daemonLifecycle) setPreviewBound(addr string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.listeners.PreviewBound = true
-	l.listeners.PreviewBoundAddr = addr
-}
-
 func (l *daemonLifecycle) setTCPBindError(msg string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.listeners.TCPBindError = msg
-}
-
-func (l *daemonLifecycle) setPreviewBindError(msg string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.listeners.PreviewBindError = msg
 }
 
 func (l *daemonLifecycle) setBindRetrying(retrying bool) {
@@ -485,30 +461,10 @@ func (l *daemonLifecycle) setBindRetrying(retrying bool) {
 	l.listeners.BindRetrying = retrying
 }
 
-func (l *daemonLifecycle) clearPreviewBound() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.listeners.PreviewBound = false
-	l.listeners.PreviewBoundAddr = ""
-}
-
-// setPreviewConfigured is setTCPConfigured for the web-tab preview listener
-// (#1856): it re-syncs the configured half on a successful live preview_listen_addr
-// rebind. Same scoping as setTCPConfigured — called only from the config-driven
-// success branches of bindPreviewLocked, never from the listener-death closure.
-func (l *daemonLifecycle) setPreviewConfigured(addr string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.listeners.PreviewConfigured = addr != ""
-	l.listeners.PreviewListenAddr = addr
-}
-
 func (l *daemonLifecycle) clearHTTPListeners() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.listeners.HTTPUnixBound = false
 	l.listeners.TCPBound = false
 	l.listeners.TCPBoundAddr = ""
-	l.listeners.PreviewBound = false
-	l.listeners.PreviewBoundAddr = ""
 }

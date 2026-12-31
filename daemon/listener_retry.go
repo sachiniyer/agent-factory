@@ -9,7 +9,7 @@ import (
 // recordBindError mirrors a bind outcome into the lifecycle snapshot that
 // `af daemon status` reads: the failure text while the attempt is failing, ""
 // once it succeeds (or the listener is configured off).
-func (wl *webListeners) recordBindError(web bool, err error) {
+func (wl *webListeners) recordBindError(err error) {
 	lc := wl.manager.lifecycle
 	if lc == nil {
 		return
@@ -18,11 +18,7 @@ func (wl *webListeners) recordBindError(web bool, err error) {
 	if err != nil {
 		msg = err.Error()
 	}
-	if web {
-		lc.setTCPBindError(msg)
-	} else {
-		lc.setPreviewBindError(msg)
-	}
+	lc.setTCPBindError(msg)
 }
 
 // Backoff for the startup bind retry. Vars so tests can shrink them.

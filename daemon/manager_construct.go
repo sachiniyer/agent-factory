@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/accountlogin"
 	"github.com/sachiniyer/agent-factory/task"
@@ -79,19 +78,9 @@ func newManagerShellForDaemon(cfg *config.Config, transactionID string) (*Manage
 // newManagerShellWithOptions is the one place a Manager is actually built. The
 // two wrappers above pass the zero options, which is production.
 func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts managerOptions) (*Manager, error) {
-	lifecycle, err := newDaemonLifecycle(transactionID, cfg.ListenAddr, cfg.PreviewListenAddr)
+	lifecycle, err := newDaemonLifecycle(transactionID, cfg.ListenAddr)
 	if err != nil {
 		return nil, err
-	}
-	// The editor-origin secret is PERSISTED (#2743): a session's
-	// VS Code origin must survive a daemon restart or the browser hands the editor a
-	// fresh, empty IndexedDB every time. Non-fatal — a daemon that cannot keep this
-	// secret should still start and simply serve editors on the app origin as before,
-	// rather than refusing to run over a preview feature that is off by default.
-	editorSecret, err := ensureEditorOriginSecret()
-	if err != nil {
-		log.WarningLog.Printf("editor preview origins disabled: %v", err)
-		editorSecret = ""
 	}
 	claimLaunchCapabilityOwnership() // before any restore: restoring a session re-establishes its default-command
 	state := config.LoadState()
@@ -113,9 +102,6 @@ func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts m
 		infoLog:                  opts.infoLog,
 		errorLog:                 opts.errorLog,
 		listenTCP:                opts.listenTCP,
-		previewOrigins:           newPreviewOriginRegistry(),
-		editorOriginSecret:       editorSecret,
-		editorLabels:             newEditorLabelIndex(),
 		editorPorts:              newEditorPortOrigins(),
 		pollReloadCh:             make(chan struct{}, 1),
 		ready:                    make(chan struct{}),
