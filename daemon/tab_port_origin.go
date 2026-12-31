@@ -124,50 +124,77 @@ func (m *Manager) localWebTabPortRefusal(sessionID, tabID string) error {
 	return nil
 }
 
-// portOwnerReclaimable reports whether owner's port may be taken back: its
-// session is gone or archived, or (a web tab) the tab is gone. A live tab's port
-// is never taken, whatever its kind, so neither previews nor editors can starve
-// the other; whoever asks last falls back to the mirror. archived says the owner
-// is an archived session's, which can come back and expect its page's storage,
-// so a web tab takes such a port only after a closed tab's (#8972).
-func (m *Manager) portOwnerReclaimable(owner string) (ok, archived bool) {
+// How early tabPortFor may take back an owner's port. A live tab's port is never
+// taken, whatever its kind, so neither previews nor editors can starve the
+// other; whoever asks last falls back to the mirror.
+const (
+	// rankLive: never. A live owner, or a session whose row is on disk but could
+	// not be loaded this pass (deferred on its config, failed to load): its tab
+	// is still open in the browser and gets its port back when it loads.
+	rankLive = 0
+	// rankClosed: a closed tab, or a session with no row left (killed).
+	rankClosed = 1
+	// rankArchived: an archived session, which can come back and expect its
+	// page's storage, so it goes after a closed tab (#8972).
+	rankArchived = 2
+	// rankUnknown: a session af does not track and cannot yet prove has no row
+	// (before the first load, or while a project's instances.json cannot be
+	// read). Taken back only when the pool is full, as before #8972.
+	rankUnknown = 3
+)
+
+// reclaimRank is owner's rank; untracked answers for a session id that is not
+// in the manager's instances (untrackedRank).
+func (m *Manager) reclaimRank(owner string, untracked func(sid string) int) int {
 	sid, tabID, isWeb := parseWebTabPortOwner(owner)
 	if !isWeb {
 		sid = owner
 	}
 	inst := m.trackedStreamSession(sid)
 	if inst == nil {
-		return true, false
+		return untracked(sid)
 	}
 	if isWeb {
 		if kind, _, found := inst.TabTargetByID(tabID); !found || kind != session.TabKindWeb {
-			return true, false
+			return rankClosed
 		}
 	}
-	archived = inst.GetLiveness() == session.LiveArchived
-	return archived, archived
+	if inst.GetLiveness() == session.LiveArchived {
+		return rankArchived
+	}
+	return rankLive
 }
 
-// reclaimRank is how early tabPortFor takes back an owner's port: 0 never (a
-// live owner), 1 a closed tab or gone session, 2 an archived session.
-func (m *Manager) reclaimRank(owner string) int {
-	switch ok, archived := m.portOwnerReclaimable(owner); {
-	case !ok:
-		return 0
-	case archived:
-		return 2
+// untrackedRank reads, once per allocation, what the manager knows about rows
+// it does not hold: those refresh read but could not materialize (treeUnloaded),
+// whether the first load has finished, and whether any project's rows could not
+// be read at all (skippedRepos). Ready is read first, so a finished load's sets
+// are the ones seen.
+func (m *Manager) untrackedRank() func(sid string) int {
+	ready := m.Ready()
+	m.mu.Lock()
+	unloaded := m.treeUnloaded // never written after publication
+	skipped := len(m.skippedRepos) > 0
+	m.mu.Unlock()
+	return func(sid string) int {
+		if _, known := unloaded[sid]; known {
+			return rankLive
+		}
+		if !ready || skipped {
+			return rankUnknown
+		}
+		return rankClosed
 	}
-	return 1
 }
 
 // webTabVictimLocked picks the owner whose port a web tab takes back (#8972):
-// one of the current pool, reclaimable, not self, whose port has (served) or has
-// not served a web tab. A closed tab's port before an archived session's, then
-// the longest idle (lastUsed), then pool order. "" when there is none.
-func (e *editorPortOrigins) webTabVictimLocked(rank map[string]int, inPool map[int]bool, self string, served bool) string {
+// one of the current pool, of a rank from rankClosed to maxRank, not self, whose
+// port has (served) or has not served a web tab. Lowest rank first, then the
+// longest idle (lastUsed), then pool order. "" when there is none.
+func (e *editorPortOrigins) webTabVictimLocked(rank map[string]int, inPool map[int]bool, self string, served bool, maxRank int) string {
 	victim := ""
 	for id, p := range e.alloc {
-		if rank[id] == 0 || id == self || !inPool[p] || e.webServed[p] != served {
+		if r := rank[id]; r == rankLive || r > maxRank || id == self || !inPool[p] || e.webServed[p] != served {
 			continue
 		}
 		if victim == "" || e.reclaimsBefore(rank, id, victim) {

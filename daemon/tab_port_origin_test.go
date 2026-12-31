@@ -878,27 +878,29 @@ func TestTabPort_WebTabVictimOrder(t *testing.T) {
 	e := newEditorPortOrigins()
 	e.alloc = map[string]int{
 		"live": 9100, "archived-old": 9101, "closed-recent": 9102, "closed-old": 9103,
-		"closed-clean": 9104, "closed-outside": 9200, "self": 9105,
+		"closed-clean": 9104, "closed-outside": 9200, "self": 9105, "unknown-old": 9106,
 	}
-	for _, p := range []int{9100, 9101, 9102, 9103, 9105, 9200} {
+	for _, p := range []int{9100, 9101, 9102, 9103, 9105, 9106, 9200} {
 		e.webServed[p] = true
 	}
 	e.lastUsed = map[int]int64{9101: 1, 9102: 50, 9103: 10, 9105: 0}
-	rank := map[string]int{"live": 0, "archived-old": 2, "closed-recent": 1, "closed-old": 1,
-		"closed-clean": 1, "closed-outside": 1, "self": 1}
+	rank := map[string]int{"live": rankLive, "archived-old": rankArchived, "closed-recent": rankClosed,
+		"closed-old": rankClosed, "closed-clean": rankClosed, "closed-outside": rankClosed, "self": rankClosed,
+		"unknown-old": rankUnknown}
 	inPool := map[int]bool{}
 	for p := 9100; p <= 9107; p++ {
 		inPool[p] = true
 	}
-	pick := func() string { return e.webTabVictimLocked(rank, inPool, "self", true) }
+	pick := func() string { return e.webTabVictimLocked(rank, inPool, "self", true, rankArchived) }
 	assert.Equal(t, "closed-old", pick(), "longest idle closed tab")
 	delete(e.alloc, "closed-old")
 	assert.Equal(t, "closed-recent", pick(), "a closed tab before an archived session")
 	delete(e.alloc, "closed-recent")
 	assert.Equal(t, "archived-old", pick())
 	delete(e.alloc, "archived-old")
-	assert.Empty(t, pick(), "never a live owner's, its own, or one outside the pool")
-	assert.Equal(t, "closed-clean", e.webTabVictimLocked(rank, inPool, "self", false))
+	assert.Empty(t, pick(), "never a live owner's, its own, one outside the pool, or an unknown one early")
+	assert.Equal(t, "unknown-old", e.webTabVictimLocked(rank, inPool, "self", true, rankUnknown), "an unknown one when the pool is full")
+	assert.Equal(t, "closed-clean", e.webTabVictimLocked(rank, inPool, "self", false, rankUnknown))
 
 	// A port's answers keep it recent.
 	f := newWebTabPortFixture(t, "9100-9103")

@@ -247,7 +247,7 @@ func (e *editorPortOrigins) saveLocked() error {
 // tabPortFor allocates (or returns the persisted) pool port for owner — a session
 // id for its editor, or webTabPortOwner for a web tab (#8816) — and makes sure its
 // loopback listener is up. When the pool is full it takes back one port whose
-// owner is reclaimable (portOwnerReclaimable), and otherwise refuses with
+// owner is reclaimable (reclaimRank), and otherwise refuses with
 // errTabPortsFull.
 func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 	pool, _, err := m.tabOriginPool()
@@ -265,8 +265,9 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 	// Resolved before taking e.mu: it takes m.mu, and nothing here may hold e.mu
 	// across a manager lock.
 	reclaimable := map[string]int{}
+	untracked := m.untrackedRank()
 	for id := range e.snapshotAlloc() {
-		reclaimable[id] = m.reclaimRank(id)
+		reclaimable[id] = m.reclaimRank(id, untracked)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -340,7 +341,7 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 		// if none is free, before it takes a clean port (#8972): otherwise every web
 		// tab ever opened would use up one more port editors can never take.
 		if isWeb && !slices.ContainsFunc(candidates, func(p int) bool { return e.webServed[p] }) {
-			if v := e.webTabVictimLocked(reclaimable, inPool, sessionID, true); v != "" {
+			if v := e.webTabVictimLocked(reclaimable, inPool, sessionID, true, rankArchived); v != "" {
 				candidates = append(candidates, e.takeBackLocked(v))
 			}
 		}
@@ -348,14 +349,17 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 			// Full: take back ONE port whose owner is gone or archived.
 			var victim string
 			if isWeb {
-				victim = e.webTabVictimLocked(reclaimable, inPool, sessionID, false)
+				// Full: rankUnknown too, a web-served port before a clean one.
+				if victim = e.webTabVictimLocked(reclaimable, inPool, sessionID, true, rankUnknown); victim == "" {
+					victim = e.webTabVictimLocked(reclaimable, inPool, sessionID, false, rankUnknown)
+				}
 			} else {
 				for id, p := range e.alloc {
 					// Only a port of the CURRENT pool may be taken back. An owner still
 					// holding a port from an earlier, wider pool is reclaimable too, but
 					// handing out its port would bind one the operator no longer declared
 					// (#8816, found by the web selftest).
-					if reclaimable[id] == 0 || id == sessionID || !inPool[p] {
+					if reclaimable[id] == rankLive || id == sessionID || !inPool[p] {
 						continue
 					}
 					if !usable(p) {

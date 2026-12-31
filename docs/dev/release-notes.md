@@ -16,6 +16,10 @@ consult the relevant notes below when preparing the announcement.
   until the pool was full, so every web tab ever opened took one more port, and
   after about 32 of them (the default pool) every new VS Code tab fell back to
   the shared address.
+- An archived session's web tab can now lose its port before the pool is full,
+  but only after every closed tab's port: if the session is restored, that tab
+  gets a new port and its browser storage starts empty. A session whose record
+  af could not load (deferred on its config, failed to load) keeps its ports.
 - An editor still never takes a port that has served a web tab, and af still
   remembers every such port.
 - An install that has already used up its clean ports is not helped. Move the
