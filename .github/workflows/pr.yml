@@ -1001,30 +1001,15 @@ jobs:
           command -v dd sh git
           dd --version 2>&1 | head -1 || echo "dd: BSD (no --version)"
 
-      # Same budget as the Linux Test job, and this is the step that sets it
-      # (#3580): the daemon package hit Go's default 10m per-package timeout here
-      # and panicked at 600.098s, on a head where the Linux job ran the same
-      # package in 355.666s — macOS is uniformly ~1.4–2x slower per test.
+      # No -race here (#8990): the Linux Test job already runs the whole suite
+      # under the race detector, and with it the daemon package took 1475-1645s
+      # on this runner and then hit its 30m limit. What this leg adds is the
+      # macOS behavior itself.
       #
-      # The number is bounded on both sides. Below, by the measured time: across
-      # nine runs on 2026-09-17 the daemon package took 627-805s here, and a slow
-      # runner multiplies that — run 35205849014 measured the same package 1.5x
-      # slower on one Build cell than on its three siblings, and 805s x 1.5 is
-      # ~1208s, past the 20m this step used to carry. 30m is 2.2x the slowest
-      # measured run and still 1.5x its slow-runner projection, so only a real
-      # wedge reaches it. Above, by this job's timeout-minutes — and the quantity
-      # that matters there is not the job's start but the package binary's,
-      # because -timeout is per test binary and its clock starts when that binary
-      # starts: after the setup steps, and after `go test` has built the tree
-      # with -race and scheduled its way to that package. Both were measured on
-      # an earlier failing job (100083920043): the setup steps cost 22s (`brew
-      # install tmux` 5s of it), and the panic landed at 600.098s inside a 765s
-      # step, so build and scheduling cost at most ~165s — an upper bound, since
-      # that slice also contains the post-panic tail. Worst case a wedged package
-      # therefore panics near 33m, and timeout-minutes: 45 leaves ~12m of margin,
-      # enough to absorb a build phase four times the measured one. Go has to win
-      # that race with room to spare: its panic names the stuck goroutines, and
-      # the runner kill this would otherwise become names nothing.
+      # -timeout is per test binary and its clock starts when that binary starts,
+      # so timeout-minutes above has to leave room for the setup and build before
+      # it: Go has to win that race, because its panic names the stuck goroutines
+      # and a runner kill names nothing (#3580).
       #
       # Stall report (#5766), report-only. Three runs ended this step ~10 minutes
       # after `=== RUN TestDeleteTabConsentEvidence`, long before the 30m above, so
@@ -1041,7 +1026,7 @@ jobs:
         env:
           AF_STALL_DIR: ${{ runner.temp }}/stall
           AF_EXECGROUP_SUDO_TEST: "1"
-        run: go test -v -race -count=1 -timeout 30m -exec "$PWD/scripts/ci-test-exec.sh" ./...
+        run: go test -v -count=1 -timeout 30m -exec "$PWD/scripts/ci-test-exec.sh" ./...
 
       - name: Report stalled test binaries
         if: always()
