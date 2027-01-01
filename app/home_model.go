@@ -430,6 +430,10 @@ type home struct {
 	// launch. Never reset — once the user has hidden every pane, the
 	// workspace stays empty until they open one (`s`).
 	initialPaneOpened bool
+	// paneLostToPrune records that pruneDeadPanes, not the user, emptied the
+	// workspace (#8981): the next selection of a live row opens its pane.
+	// Cleared by any pane opening.
+	paneLostToPrune bool
 	// automations is the bottom section of the left rail (#1087): compact
 	// task rows only — S/Enter open its full task manager as the stateTasks
 	// overlay
