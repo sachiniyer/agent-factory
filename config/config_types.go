@@ -612,13 +612,6 @@ type Config struct {
 	// never be able to open an unauthenticated network port. See
 	// docs/remote-http-auth.md.
 	AllowUnauthenticatedNetwork bool `json:"allow_unauthenticated_network" toml:"allow_unauthenticated_network"`
-	// PreviewListenAddr is network.preview_listen_addr, RETIRED (#8972): it bound a
-	// second listener that served each VS Code tab on its own *.localhost name, and
-	// VS Code tabs now use network.tab_origin_ports. Nothing reads it. It is kept
-	// for one release so a file that sets it keeps decoding, with a load warning
-	// (warnRetiredPreviewListenAddr); the release after, it moves to
-	// removedConfigKeys.
-	PreviewListenAddr string `json:"preview_listen_addr,omitempty" toml:"preview_listen_addr,omitempty"`
 	// TabOriginPorts is network.tab_origin_ports: the pool of loopback ports
 	// (W5.2, #8816) the daemon gives each session's VS Code editor and each local
 	// web tab its own origin from, e.g. "9100-9119" or "9100,9105-9107". A port is

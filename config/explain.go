@@ -214,5 +214,8 @@ func UnknownConfigKeyError(key string) error {
 	if removedRootAgentKey(key) {
 		return &unknownConfigKeyError{RemovedRootAgentError()}
 	}
+	if removedPreviewListenAddrKey(key) {
+		return &unknownConfigKeyError{errors.New(RemovedPreviewListenAddrMessage)}
+	}
 	return &unknownConfigKeyError{fmt.Errorf("unknown config key %q; run `af config list` to see all keys", key)}
 }

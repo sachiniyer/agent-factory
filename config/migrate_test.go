@@ -46,7 +46,6 @@ sandbox_ssh = 'ssh sandbox-host'
 sandbox_binary = '/opt/af-custom'
 sandbox_push_credentials = true
 listen_addr = '0.0.0.0:8443'
-preview_listen_addr = '127.0.0.1:8444'
 editor_origin_ports = '9100-9119'
 require_token = true
 require_loopback_token = true
@@ -344,8 +343,7 @@ func TestDeprecatedKeyWarningsNameTheMigrateVerb(t *testing.T) {
 				_, err = parseConfigTOML([]byte(tc.body), "config.toml")
 			}
 			require.NoError(t, err)
-			// The retired-key warning names its own remedy (`af config unset`).
-			logged := withoutRetiredPreviewWarning(warnings.String())
+			logged := warnings.String()
 			require.NotEmpty(t, logged, "the fixture must warn, or the pin proves nothing")
 			for _, line := range strings.Split(strings.TrimRight(logged, "\n"), "\n") {
 				assert.Contains(t, line, "af config migrate",
@@ -808,13 +806,13 @@ require_token = true
 // When the destination table already exists, the carried block lands
 // directly above the migrated key inside it.
 func TestMigrateCarriesTheCommentIntoAnExistingSection(t *testing.T) {
-	path := migrateHome(t, "# security: bind the control plane to loopback only\nlisten_addr = '127.0.0.1:8443'\n\n[network]\npreview_listen_addr = '127.0.0.1:8444'\n")
+	path := migrateHome(t, "# security: bind the control plane to loopback only\nlisten_addr = '127.0.0.1:8443'\n\n[network]\nrequire_token = true\n")
 
 	_, err := MigrateGlobalConfig()
 	require.NoError(t, err)
 
 	want := `[network]
-preview_listen_addr = '127.0.0.1:8444'
+require_token = true
 # security: bind the control plane to loopback only
 listen_addr = '127.0.0.1:8443'
 `

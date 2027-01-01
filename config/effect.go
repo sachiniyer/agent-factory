@@ -47,10 +47,6 @@ const (
 	// than happens rather than claiming a daemon acted. The slice that lets the
 	// daemon install owns re-deciding this.
 	EffectNextAfLaunch
-	// EffectNone: a retired key that is still accepted for a release but that
-	// nothing reads (network.preview_listen_addr, #8972). Its notice says so,
-	// whatever the daemon did, and the save also carries the retirement warning.
-	EffectNone
 )
 
 // keyEffectClasses is the ONE place a config key's effect timing is decided. The
@@ -104,8 +100,6 @@ var keyEffectClasses = map[string]EffectClass{
 	// warning and reported as deferred to the next daemon start — the class here is
 	// the success case; the runtime outcome overrides the notice on failure.
 	"network.listen_addr": EffectAppliedLive,
-	// Retired (#8972): accepted for one release, read by nothing.
-	"network.preview_listen_addr": EffectNone,
 	// The tab-origin pool is read from the live config on every allocation
 	// (tabPortFor), and the web UI asks for a tab's origin on every load, so a
 	// saved pool, the first one included, is used at each tab's next load with
@@ -287,9 +281,8 @@ type ApplyOutcome struct {
 	// NOT report that every changed key took effect — FailedListenerKeys is the
 	// rest of that answer.
 	DaemonApply DaemonApply
-	// FailedListenerKeys names the socket keys (network.listen_addr /
-	// network.preview_listen_addr) whose live rebind failed, so bind-new-before-close
-	// left the OLD listener serving. Both daemon.ApplyConfigResult and
+	// FailedListenerKeys names the socket key (network.listen_addr) whose live
+	// rebind failed, so bind-new-before-close left the OLD listener serving. Both daemon.ApplyConfigResult and
 	// daemon.ApplyConfigResponse carry this; config owns no daemon types and must not
 	// import daemon (daemon imports config), so it travels as the plain slice.
 	FailedListenerKeys []string
@@ -344,14 +337,6 @@ var saveRules = []saveRule{
 		applies: func(_ string, o ApplyOutcome) bool { return o.DaemonApply == DaemonApplyUnset },
 		status:  ApplyStatusUnknown,
 		notice:  staticNotice("Saved — the daemon's apply result was never recorded, which is an af bug; the file holds the new value."),
-	},
-	// A retired key has no effect to report, whatever the daemon did with the
-	// save, so it outranks every row below. Its status is "applied": nothing is
-	// left for any daemon or launch to apply.
-	{
-		applies: classIs(EffectNone),
-		status:  ApplyStatusApplied,
-		notice:  staticNotice("Saved — this setting no longer has any effect."),
 	},
 	// Uncertainty about a LIVE key outranks every recorded answer below: once the
 	// apply's answer is lost, refused, or contradicted by the digest, nothing
@@ -506,8 +491,8 @@ func EffectNotice(key string, outcome ApplyOutcome) string {
 	return rule.notice(key)
 }
 
-// listenerRebindDeferredNotice is the honest notice when a network.listen_addr /
-// network.preview_listen_addr change could NOT be applied to the running daemon:
+// listenerRebindDeferredNotice is the honest notice when a network.listen_addr
+// change could NOT be applied to the running daemon:
 // the bind-new-before-close rebind failed, so the OLD listener is still serving. The
 // value is on disk and takes effect on the next daemon start; the actionable
 // reason (address + why) rides alongside in the save surface's warnings. Like every

@@ -231,18 +231,6 @@ var configManifest = []ManifestEntry{
 
 	// ---- Tier 3: everything else user-facing ----
 	{
-		Key:        "network.preview_listen_addr",
-		Type:       "string",
-		Default:    `""`,
-		Purpose:    "Retired (#8972): no longer does anything. VS Code tabs use network.tab_origin_ports. Still accepted for one release, with a warning; remove it with `af config unset network.preview_listen_addr`.",
-		Tier:       TierAdvanced,
-		Settable:   true,
-		Sources:    sourceGlobalOnly,
-		Precedence: precedenceGlobal,
-		Merge:      MergeReplace,
-		Formats:    formatTOMLJSON,
-	},
-	{
 		Key:        "network.tab_origin_ports",
 		Type:       "string",
 		Default:    `""`,

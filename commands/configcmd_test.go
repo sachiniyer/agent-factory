@@ -172,7 +172,6 @@ func TestConfigListDistinguishesUnsetFromConfiguredEmpty(t *testing.T) {
 	initial := list()
 	for _, key := range []string{
 		"session_env_passthrough",
-		"network.preview_listen_addr",
 		"network.cors_allowed_origins",
 		"on_archive_command",
 		"vscode_server_binary",
@@ -461,7 +460,6 @@ func TestConfigGetNetworkFlatAliasesMatchCanonicalKeys(t *testing.T) {
 	tempAFHome(t)
 	for _, tc := range []struct{ legacy, canonical string }{
 		{legacy: "listen_addr", canonical: "network.listen_addr"},
-		{legacy: "preview_listen_addr", canonical: "network.preview_listen_addr"},
 		{legacy: "require_token", canonical: "network.require_token"},
 		{legacy: "require_loopback_token", canonical: "network.require_loopback_token"},
 		{legacy: "cors_allowed_origins", canonical: "network.cors_allowed_origins"},
@@ -492,14 +490,12 @@ func TestConfigListUsesCanonicalNetworkRowsForFlatAndGroupedSources(t *testing.T
 	}
 	if err := os.WriteFile(filepath.Join(home, config.TomlConfigFileName), []byte(`
 listen_addr = "0.0.0.0:8443"
-preview_listen_addr = "0.0.0.0:8444"
 require_token = true
 require_loopback_token = true
 cors_allowed_origins = ["https://old.example.com"]
 
 [network]
 listen_addr = ""
-preview_listen_addr = ""
 require_token = false
 require_loopback_token = false
 cors_allowed_origins = []
@@ -522,7 +518,6 @@ cors_allowed_origins = []
 	}
 	for key, want := range map[string]string{
 		"network.listen_addr":            `""`,
-		"network.preview_listen_addr":    `""`,
 		"network.require_token":          "false",
 		"network.require_loopback_token": "false",
 		"network.cors_allowed_origins":   `""`,
@@ -531,7 +526,7 @@ cors_allowed_origins = []
 			t.Errorf("canonical grouped winner for %s = %q, want %q", key, got, want)
 		}
 	}
-	for _, legacy := range []string{"listen_addr", "preview_listen_addr", "require_token", "require_loopback_token", "cors_allowed_origins"} {
+	for _, legacy := range []string{"listen_addr", "require_token", "require_loopback_token", "cors_allowed_origins"} {
 		if _, duplicate := rows[legacy]; duplicate {
 			t.Errorf("flat alias %s produced a second list row", legacy)
 		}
@@ -829,7 +824,7 @@ func TestConfigListJSONEnvelope(t *testing.T) {
 		switch e.Key {
 		case "default_program":
 			haveDefaultProgram = true
-		case "network.preview_listen_addr":
+		case "vscode_server_binary":
 			haveEmptyString = e.Value == ""
 		case "session_env_passthrough":
 			haveNilList = e.Value == nil

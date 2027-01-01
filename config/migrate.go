@@ -204,8 +204,9 @@ func (r *MigrationResult) Changed() bool {
 // removedConfigKeys lists the removed features' config keys migrate strips
 // outright — they are inert, so the migration's job is deletion rather than a
 // spelling move. The load-time notice for each names this verb; removed.go's
-// table owns the notice itself.
-var removedConfigKeys = []string{LegacyRootAgentsKey, "root_agent"}
+// table owns the notice itself. A dotted entry is one leaf of a table; the rest
+// are top-level keys or tables.
+var removedConfigKeys = []string{LegacyRootAgentsKey, "root_agent", "preview_listen_addr", "network.preview_listen_addr"}
 
 // MigratedKey is one deprecated key rewritten to its current spelling.
 type MigratedKey struct {
@@ -431,19 +432,34 @@ func migrateConfigFileWithPolicy(locked lockedTarget, doc migrateDocKind) (*Migr
 	// themselves as exemptions for the rewrite guard, since the values they
 	// held are inert by definition and their decode is expected to change.
 	for _, key := range removedConfigKeys {
-		if _, present := metadata.shape[key]; !present {
-			continue
-		}
-		updated, removed, err := removeTOMLTopLevelTable(content, key)
-		if err != nil {
-			return nil, err
+		section, leaf, dotted := strings.Cut(key, ".")
+		var (
+			updated string
+			removed bool
+		)
+		if dotted {
+			table, _ := metadata.shape[section].(map[string]any)
+			if _, present := table[leaf]; !present {
+				continue
+			}
+			updated, removed = deleteTOMLScalar(content, section, leaf)
+		} else {
+			if _, present := metadata.shape[key]; !present {
+				continue
+			}
+			if updated, removed, err = removeTOMLTopLevelTable(content, key); err != nil {
+				return nil, err
+			}
 		}
 		if !removed {
 			return nil, unremovableKeyError(key, prettyPath)
 		}
 		content = updated
 		result.Removed = append(result.Removed, key)
-		exempt = append(exempt, key)
+		if !removedPreviewListenAddrKey(key) {
+			// Config does not decode preview_listen_addr, so there is nothing to exempt.
+			exempt = append(exempt, key)
+		}
 	}
 	if !result.Changed() {
 		// "Nothing to migrate" is a claim about a file, so it has to be about

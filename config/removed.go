@@ -332,9 +332,41 @@ func resetRemovedRootAgentWarnings() {
 	removedRootAgentWarned.Clear()
 }
 
+// RemovedPreviewListenAddrMessage is the `af config set`/`unset` refusal and
+// the load warning for network.preview_listen_addr (#8972), in either spelling.
+// It bound a second listener for VS Code tabs, which now use a port of
+// network.tab_origin_ports. A file that still sets it keeps loading.
+const RemovedPreviewListenAddrMessage = "network.preview_listen_addr was removed (#8972): VS Code tabs use a port of network.tab_origin_ports; the key is ignored — run `af config migrate` to drop it"
+
+func removedPreviewListenAddrKey(key string) bool {
+	return key == "network.preview_listen_addr" || key == "preview_listen_addr"
+}
+
+// shapeHoldsRemovedPreviewListenAddr reports whether a decoded source shape
+// sets the key flat or under [network].
+func shapeHoldsRemovedPreviewListenAddr(shape map[string]any) bool {
+	network, _ := shape["network"].(map[string]any)
+	_, grouped := network["preview_listen_addr"]
+	_, flat := shape["preview_listen_addr"]
+	return grouped || flat
+}
+
+var removedPreviewListenAddrWarned sync.Map
+
+func warnRemovedPreviewListenAddr(shape map[string]any, source string) {
+	if !shapeHoldsRemovedPreviewListenAddr(shape) {
+		return
+	}
+	if _, seen := removedPreviewListenAddrWarned.LoadOrStore(source, struct{}{}); seen {
+		return
+	}
+	log.WarningLog.Printf("%s: %s", source, RemovedPreviewListenAddrMessage)
+}
+
 // removedKeyError returns the migration error for a canonical config key a
-// removed feature owned — auto_yes, anything under [backlog], or either
-// root-agent key (#8247) — or nil when the key is live. The set/unset paths
+// removed feature owned — auto_yes, anything under [backlog], either
+// root-agent key (#8247), or network.preview_listen_addr (#8972) — or nil when
+// the key is live. The set/unset paths
 // call it once instead of enumerating tombstones.
 func removedKeyError(key string) error {
 	if key == "auto_yes" {
@@ -346,6 +378,9 @@ func removedKeyError(key string) error {
 	if removedRootAgentKey(key) {
 		return RemovedRootAgentError()
 	}
+	if removedPreviewListenAddrKey(key) {
+		return errors.New(RemovedPreviewListenAddrMessage)
+	}
 	return nil
 }
 
@@ -355,4 +390,10 @@ func removedKeyError(key string) error {
 // the specific notice above already named it.
 func removedBacklogKeyPath(key []string) bool {
 	return len(key) > 0 && key[0] == "backlog"
+}
+
+// removedPreviewListenAddrKeyPath is removedBacklogKeyPath for the removed
+// network.preview_listen_addr, flat or grouped.
+func removedPreviewListenAddrKeyPath(key []string) bool {
+	return removedPreviewListenAddrKey(strings.Join(key, "."))
 }

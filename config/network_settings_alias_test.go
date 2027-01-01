@@ -31,14 +31,6 @@ func TestNetworkSettingsAliasesUseGroupedPresence(t *testing.T) {
 			read:          func(cfg *Config) string { return cfg.ListenAddr },
 		},
 		{
-			name: "preview listen address", legacyKey: "preview_listen_addr", canonical: "network.preview_listen_addr",
-			oldOnly: `preview_listen_addr = "0.0.0.0:8001"`, groupOnly: "[network]\npreview_listen_addr = \"127.0.0.1:9001\"",
-			bothEqual: "preview_listen_addr = \"127.0.0.1:9001\"\n[network]\npreview_listen_addr = \"127.0.0.1:9001\"",
-			conflict:  "preview_listen_addr = \"0.0.0.0:8001\"\n[network]\npreview_listen_addr = \"\"",
-			oldValue:  "0.0.0.0:8001", groupValue: "127.0.0.1:9001", equalValue: "127.0.0.1:9001",
-			read: func(cfg *Config) string { return cfg.PreviewListenAddr },
-		},
-		{
 			name: "token requirement", legacyKey: "require_token", canonical: "network.require_token",
 			oldOnly: `require_token = true`, groupOnly: "[network]\nrequire_token = true",
 			bothEqual: "require_token = true\n[network]\nrequire_token = true",
@@ -89,7 +81,7 @@ func TestNetworkSettingsAliasesUseGroupedPresence(t *testing.T) {
 					cfg, err := parseConfigTOML([]byte(parseCase.body+"\n"), "network-settings.toml")
 					require.NoError(t, err)
 					assert.Equal(t, parseCase.want, tc.read(cfg))
-					logged := withoutRetiredPreviewWarning(warnings.String())
+					logged := warnings.String()
 					if !parseCase.legacy {
 						assert.Empty(t, logged)
 						return
@@ -111,7 +103,6 @@ func TestNetworkSettingsFlatJSONAliasesRemainSupported(t *testing.T) {
 	warnings := captureLog(t, &aflog.WarningLog)
 	cfg, err := parseConfig([]byte(`{
 		"listen_addr":"0.0.0.0:8443",
-		"preview_listen_addr":"127.0.0.1:8444",
 		"require_token":true,
 		"require_loopback_token":true,
 		"allow_unauthenticated_network":true,
@@ -119,13 +110,12 @@ func TestNetworkSettingsFlatJSONAliasesRemainSupported(t *testing.T) {
 	}`), "config.json")
 	require.NoError(t, err)
 	assert.Equal(t, "0.0.0.0:8443", cfg.ListenAddr)
-	assert.Equal(t, "127.0.0.1:8444", cfg.PreviewListenAddr)
 	assert.True(t, cfg.RequireToken)
 	assert.True(t, cfg.RequireLoopbackToken)
 	assert.True(t, cfg.AllowUnauthenticatedNetwork)
 	assert.Equal(t, []string{"https://af.example.com"}, cfg.CORSAllowedOrigins)
 	for _, canonical := range []string{
-		"network.listen_addr", "network.preview_listen_addr", "network.require_token",
+		"network.listen_addr", "network.require_token",
 		"network.require_loopback_token", "network.allow_unauthenticated_network", "network.cors_allowed_origins",
 	} {
 		assert.Contains(t, warnings.String(), canonical)
@@ -136,10 +126,10 @@ func TestNetworkSettingsFlatJSONAliasesRemainSupported(t *testing.T) {
 
 func TestNetworkAliasManifestAndEffectsUseCanonicalNames(t *testing.T) {
 	canonical := []string{
-		"network.listen_addr", "network.preview_listen_addr", "network.require_token",
+		"network.listen_addr", "network.require_token",
 		"network.require_loopback_token", "network.allow_unauthenticated_network", "network.cors_allowed_origins",
 	}
-	legacy := []string{"listen_addr", "preview_listen_addr", "require_token", "require_loopback_token", "allow_unauthenticated_network", "cors_allowed_origins"}
+	legacy := []string{"listen_addr", "require_token", "require_loopback_token", "allow_unauthenticated_network", "cors_allowed_origins"}
 	manifestKeys := make([]string, 0, len(Manifest()))
 	for _, entry := range Manifest() {
 		manifestKeys = append(manifestKeys, entry.Key)
@@ -148,12 +138,8 @@ func TestNetworkAliasManifestAndEffectsUseCanonicalNames(t *testing.T) {
 		assert.True(t, slices.Contains(manifestKeys, key), "manifest missing %s", key)
 		assert.False(t, slices.Contains(manifestKeys, legacy[i]), "legacy alias must not be a second row")
 		assert.True(t, slices.Contains(SettableKeys(), key), "settable list missing %s", key)
-		want := EffectAppliedLive
-		if key == "network.preview_listen_addr" {
-			want = EffectNone // retired (#8972)
-		}
-		assert.Equal(t, want, KeyEffectClass(key))
-		assert.Equal(t, want, KeyEffectClass(legacy[i]))
+		assert.Equal(t, EffectAppliedLive, KeyEffectClass(key))
+		assert.Equal(t, EffectAppliedLive, KeyEffectClass(legacy[i]))
 	}
 
 	briefing := RenderBriefing(DefaultConfig(), "config.toml")
@@ -169,7 +155,6 @@ func TestNetworkAliasSetPreservesLegacyForDowngradeAndUnknownKeys(t *testing.T) 
 		assert                       func(*testing.T, *Config)
 	}{
 		{name: "listen", key: "listen_addr", value: "127.0.0.1:9000", legacyLine: "listen_addr = '127.0.0.1:9000'", assert: func(t *testing.T, cfg *Config) { assert.Equal(t, "127.0.0.1:9000", cfg.ListenAddr) }},
-		{name: "preview", key: "preview_listen_addr", value: "127.0.0.1:9001", legacyLine: "preview_listen_addr = '127.0.0.1:9001'", assert: func(t *testing.T, cfg *Config) { assert.Equal(t, "127.0.0.1:9001", cfg.PreviewListenAddr) }},
 		{name: "token", key: "require_token", value: "false", legacyLine: "require_token = false", assert: func(t *testing.T, cfg *Config) { assert.False(t, cfg.RequireToken) }},
 		{name: "loopback token", key: "require_loopback_token", value: "false", legacyLine: "require_loopback_token = false", assert: func(t *testing.T, cfg *Config) { assert.False(t, cfg.RequireLoopbackToken) }},
 		{name: "unauthenticated opt-in", key: "allow_unauthenticated_network", value: "false", legacyLine: "allow_unauthenticated_network = false", assert: func(t *testing.T, cfg *Config) { assert.False(t, cfg.AllowUnauthenticatedNetwork) }},
@@ -212,7 +197,7 @@ func TestNetworkAliasSetPreservesLegacyForDowngradeAndUnknownKeys(t *testing.T) 
 
 func networkAliasOldEncoded(key string) string {
 	switch key {
-	case "listen_addr", "preview_listen_addr":
+	case "listen_addr":
 		return `"0.0.0.0:8000"`
 	case "require_token", "require_loopback_token", "allow_unauthenticated_network":
 		return "true"
@@ -238,7 +223,6 @@ func TestNetworkAliasUnsetRemovesBothSpellingsWithoutResurrection(t *testing.T) 
 		assert                func(*testing.T, *Config)
 	}{
 		{legacy: "listen_addr", flat: `"0.0.0.0:8000"`, grouped: `""`, assert: func(t *testing.T, cfg *Config) { assert.Equal(t, defaultListenAddr, cfg.ListenAddr) }},
-		{legacy: "preview_listen_addr", flat: `"0.0.0.0:8001"`, grouped: `""`, assert: func(t *testing.T, cfg *Config) { assert.Empty(t, cfg.PreviewListenAddr) }},
 		{legacy: "require_token", flat: "true", grouped: "false", assert: func(t *testing.T, cfg *Config) { assert.False(t, cfg.RequireToken) }},
 		{legacy: "require_loopback_token", flat: "true", grouped: "false", assert: func(t *testing.T, cfg *Config) { assert.False(t, cfg.RequireLoopbackToken) }},
 		{legacy: "allow_unauthenticated_network", flat: "true", grouped: "false", assert: func(t *testing.T, cfg *Config) { assert.False(t, cfg.AllowUnauthenticatedNetwork) }},
@@ -269,14 +253,12 @@ func TestNetworkAliasUnsetRemovesBothSpellingsWithoutResurrection(t *testing.T) 
 func TestNetworkAliasCurrentValueAcceptsBothSpellings(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:9000"
-	cfg.PreviewListenAddr = "127.0.0.1:9001"
 	cfg.RequireToken = true
 	cfg.RequireLoopbackToken = true
 	cfg.AllowUnauthenticatedNetwork = true
 	cfg.CORSAllowedOrigins = []string{"https://af.example.com"}
 	for _, tc := range []struct{ legacy, canonical, want string }{
 		{legacy: "listen_addr", canonical: "network.listen_addr", want: "127.0.0.1:9000"},
-		{legacy: "preview_listen_addr", canonical: "network.preview_listen_addr", want: "127.0.0.1:9001"},
 		{legacy: "require_token", canonical: "network.require_token", want: "true"},
 		{legacy: "require_loopback_token", canonical: "network.require_loopback_token", want: "true"},
 		{legacy: "allow_unauthenticated_network", canonical: "network.allow_unauthenticated_network", want: "true"},
@@ -331,7 +313,7 @@ func TestNetworkAliasDefaultMaterializationUsesGroupedTOMLOnly(t *testing.T) {
 	body := string(written)
 	assert.Contains(t, body, "[network]\n")
 	assert.Contains(t, body, "listen_addr = '127.0.0.1:8443'")
-	for _, legacy := range []string{"listen_addr =", "preview_listen_addr =", "require_token =", "require_loopback_token =", "allow_unauthenticated_network =", "cors_allowed_origins ="} {
+	for _, legacy := range []string{"listen_addr =", "require_token =", "require_loopback_token =", "allow_unauthenticated_network =", "cors_allowed_origins ="} {
 		beforeNetwork, _, _ := strings.Cut(body, "[network]")
 		assert.NotContains(t, beforeNetwork, legacy)
 	}
@@ -343,7 +325,6 @@ func TestNetworkAliasJSONUpgradeKeepsFlatValuesForDowngrade(t *testing.T) {
 	legacyJSON := `{
 		"schema_version":1,
 		"listen_addr":"0.0.0.0:8443",
-		"preview_listen_addr":"127.0.0.1:8444",
 		"require_token":true,
 		"require_loopback_token":true,
 		"allow_unauthenticated_network":true,
@@ -358,7 +339,7 @@ func TestNetworkAliasJSONUpgradeKeepsFlatValuesForDowngrade(t *testing.T) {
 	body := string(written)
 	assert.Contains(t, body, "[network]\n")
 	for _, fragment := range []string{
-		"listen_addr = '0.0.0.0:8443'", "preview_listen_addr = '127.0.0.1:8444'",
+		"listen_addr = '0.0.0.0:8443'",
 		"require_token = true", "require_loopback_token = true",
 		"allow_unauthenticated_network = true",
 		"cors_allowed_origins = ['https://af.example.com']",
@@ -369,7 +350,6 @@ func TestNetworkAliasJSONUpgradeKeepsFlatValuesForDowngrade(t *testing.T) {
 	var downgraded Config
 	require.NoError(t, toml.Unmarshal(written, &downgraded))
 	assert.Equal(t, upgraded.ListenAddr, downgraded.ListenAddr)
-	assert.Equal(t, upgraded.PreviewListenAddr, downgraded.PreviewListenAddr)
 	assert.Equal(t, upgraded.RequireToken, downgraded.RequireToken)
 	assert.Equal(t, upgraded.RequireLoopbackToken, downgraded.RequireLoopbackToken)
 	assert.Equal(t, upgraded.AllowUnauthenticatedNetwork, downgraded.AllowUnauthenticatedNetwork)
@@ -389,7 +369,6 @@ func TestNetworkAliasDocumentationUsesCanonicalTableAndNamesAliases(t *testing.T
 	assert.Contains(t, string(configuration), "[network]\nlisten_addr =")
 	for _, tc := range []struct{ legacy, canonical string }{
 		{legacy: "listen_addr", canonical: "network.listen_addr"},
-		{legacy: "preview_listen_addr", canonical: "network.preview_listen_addr"},
 		{legacy: "require_token", canonical: "network.require_token"},
 		{legacy: "require_loopback_token", canonical: "network.require_loopback_token"},
 		{legacy: "allow_unauthenticated_network", canonical: "network.allow_unauthenticated_network"},

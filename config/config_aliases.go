@@ -35,7 +35,6 @@ var configKeyAliases = []configKeyAlias{
 	{canonical: "sandbox.binary", legacy: "sandbox_binary", section: "sandbox", leaf: "binary"},
 	{canonical: "sandbox.push_credentials", legacy: "sandbox_push_credentials", section: "sandbox", leaf: "push_credentials"},
 	{canonical: "network.listen_addr", legacy: "listen_addr", section: "network", leaf: "listen_addr"},
-	{canonical: "network.preview_listen_addr", legacy: "preview_listen_addr", section: "network", leaf: "preview_listen_addr"},
 	// The pool serves web tabs as well as editors since #8816, so its name says
 	// tab; network.editor_origin_ports is its earlier grouped name.
 	{canonical: "network.tab_origin_ports", legacy: "editor_origin_ports", section: "network", leaf: "tab_origin_ports", former: []string{"editor_origin_ports"}},
@@ -63,7 +62,6 @@ type globalSettingsTables struct {
 	} `toml:"sandbox"`
 	Network struct {
 		ListenAddr                  string   `toml:"listen_addr"`
-		PreviewListenAddr           string   `toml:"preview_listen_addr"`
 		TabOriginPorts              string   `toml:"tab_origin_ports"`
 		EditorOriginPorts           string   `toml:"editor_origin_ports"`
 		RequireToken                bool     `toml:"require_token"`

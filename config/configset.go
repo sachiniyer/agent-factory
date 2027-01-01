@@ -84,8 +84,7 @@ type SetResult struct {
 //
 // network.require_loopback_token is deliberately absent too: it is inert while
 // require_token is false (tokenDisabled short-circuits the gate), so it neither
-// creates nor rescues the exposure. network.preview_listen_addr is retired
-// (#8972) and binds nothing, so it only warns.
+// creates nor rescues the exposure.
 func listenerWriteRefusal(key string, resulting *Config) string {
 	switch canonicalConfigKey(key) {
 	case "network.listen_addr", "network.require_token":
@@ -133,12 +132,6 @@ func exposureWarning(cfg *Config, key string) string {
 	switch key {
 	case "network.listen_addr", "network.require_token":
 		return ListenerExposureNotice(cfg)
-	case "network.preview_listen_addr":
-		// Retired (#8972): a write that leaves it set is told it does nothing.
-		if cfg.PreviewListenAddr != "" {
-			return RetiredPreviewListenAddrMessage
-		}
-		return ""
 	default:
 		return ""
 	}

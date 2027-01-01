@@ -119,7 +119,7 @@ func TestLoadInRepoConfigEmptyValueIsSet(t *testing.T) {
 // global-only and is MISSING from the map: an absent key is never iterated, so
 // it is never checked. That blindness is exactly how #1817 shipped, when the map
 // was a hand-copied literal and vscode_server_binary quietly fell out of it, and
-// it is the drift this new key (preview_listen_addr, #1856) could have repeated.
+// it is the drift any new global-only key could repeat.
 //
 // inRepoGlobalOnlyKeys = manifestGlobalOnlyKeySet() closes that: the map cannot
 // fall behind the manifest because it IS the manifest's global-only projection.
@@ -140,11 +140,10 @@ func TestInRepoGlobalOnlyKeysAreExactlyTheManifestsGlobalOnlyKeys(t *testing.T) 
 	}
 	require.NotEmpty(t, want, "the manifest must declare at least one global-only key, or this test proves nothing")
 
-	// Named explicitly so preview_listen_addr's global-only membership is pinned by
-	// this test, not merely implied by the set comparison — the reviewer's P3 was
-	// precisely "is this new key in the global-only set?".
-	require.True(t, want["preview_listen_addr"],
-		"preview_listen_addr is sourceGlobalOnly in the manifest, so it must count as a global-only key")
+	// Named explicitly so a flat alias's global-only membership is pinned by this
+	// test, not merely implied by the set comparison.
+	require.True(t, want["listen_addr"],
+		"listen_addr is sourceGlobalOnly in the manifest, so it must count as a global-only key")
 
 	assert.Equal(t, want, inRepoGlobalOnlyKeys,
 		"inRepoGlobalOnlyKeys must be EXACTLY the manifest's global-only keys. If this fails the map has drifted "+
