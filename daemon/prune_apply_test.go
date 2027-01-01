@@ -912,3 +912,34 @@ func TestPruneApply_StartupResumeStopsCleanlyWhenItsBudgetIsSpent(t *testing.T) 
 	assert.True(t, inst.IsPruned(), "a pass with budget finishes it")
 	assert.Empty(t, tombstones(t, archived))
 }
+
+// TestPruneApply_RejudgesUnderLockWithAFreshWorktreeListing (#8988): the plan
+// an apply makes reads each repository's `git worktree list` once and answers
+// every row from that snapshot. The deletion must not: after the plan lists the
+// row, its archived worktree is switched to another branch at the same commit —
+// HEAD still equals the kept branch's tip and the tree is clean, so only the
+// listing's branch attribute tells the occupant is no longer this session's.
+// Apply's under-lock judgment lists afresh, sees it, and refuses; reusing the
+// plan's listing would have deleted the worktree.
+func TestPruneApply_RejudgesUnderLockWithAFreshWorktreeListing(t *testing.T) {
+	manager, repoID, _, inst, archived := seedPrunableArchive(t, "fresh-listing")
+	c := planOf(t, manager, repoID)
+
+	calls := 0
+	prunePostProbeHook = func(*session.Instance) {
+		calls++
+		if calls == 1 { // the apply's plan, after its listing was read
+			gitOut(t, archived, "checkout", "-q", "-b", "af/other-checkout")
+		}
+	}
+	t.Cleanup(func() { prunePostProbeHook = nil })
+
+	resp, err := manager.PruneSessions(applyReq(repoID, c.ID))
+	require.NoError(t, err)
+	require.Equal(t, 1, calls, "the plan listed the row before the change")
+	assert.Empty(t, resp.Pruned, "apply must not act on the plan's listing")
+	require.Len(t, resp.Skipped, 1, "%+v", resp.Skipped)
+	assert.Contains(t, resp.Skipped[0].Reason, "is on branch af/other-checkout")
+	assert.DirExists(t, archived)
+	assert.False(t, inst.IsPruned())
+}

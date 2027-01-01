@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -185,6 +186,13 @@ type PruneForgottenEntry struct {
 // whose worktree bytes are reclaimable. Without req.Apply it writes nothing;
 // with it, pruneApply deletes what the verdict lists (#5189).
 func (m *Manager) PruneSessions(req PruneSessionsRequest) (PruneSessionsResponse, error) {
+	return m.PruneSessionsContext(context.Background(), req)
+}
+
+// PruneSessionsContext is PruneSessions for a caller with a request context:
+// when ctx ends, a dry run stops its scan (#8988). An apply runs to completion
+// either way.
+func (m *Manager) PruneSessionsContext(ctx context.Context, req PruneSessionsRequest) (PruneSessionsResponse, error) {
 	// Candidates is a required array on the wire: a nil slice marshals as
 	// null and breaks clients that iterate without a null special case, so
 	// the empty-result response must carry [] (#5136 Codex round 8).
@@ -215,7 +223,10 @@ func (m *Manager) PruneSessions(req PruneSessionsRequest) (PruneSessionsResponse
 	if len(req.Only) > 0 || len(req.ForgetOnly) > 0 {
 		return resp, fmt.Errorf("only binds an --apply to a confirmed plan; it has no meaning on a dry run")
 	}
-	candidates, skipped, warnings := m.pruneCandidates(req, resp.ArchivedBefore)
+	candidates, skipped, warnings, err := m.pruneCandidates(ctx, req, resp.ArchivedBefore)
+	if err != nil {
+		return resp, err
+	}
 	resp.Skipped = skipped
 	resp.Warnings = warnings
 	resp.Candidates = candidates
@@ -234,7 +245,10 @@ var prunePostProbeHook func(*session.Instance)
 // pruneCandidates enumerates every in-scope session row — the live map plus
 // on-disk rows the daemon could not materialize — classifies each as
 // eligible/skipped, and measures what the eligible ones would reclaim.
-func (m *Manager) pruneCandidates(req PruneSessionsRequest, cutoff time.Time) ([]PruneCandidate, []PruneSkippedEntry, []string) {
+//
+// ctx ends the scan early when the caller stops waiting for it; the error is
+// then ctx's and the other results are nil.
+func (m *Manager) pruneCandidates(ctx context.Context, req PruneSessionsRequest, cutoff time.Time) ([]PruneCandidate, []PruneSkippedEntry, []string, error) {
 	type candidateRow struct {
 		repoID   string
 		instance *session.Instance
@@ -308,7 +322,16 @@ func (m *Manager) pruneCandidates(req PruneSessionsRequest, cutoff time.Time) ([
 	// See PruneSessions: the slice must be non-nil so a zero-candidate run
 	// marshals [] rather than null.
 	candidates := []PruneCandidate{}
-	for _, row := range rows {
+	// One `git worktree list` per repository for the whole scan (#8988), not
+	// one per row: every row here is a preview, and apply re-judges each one
+	// under its own lock with a fresh listing before it deletes anything.
+	var listings sessiongit.WorktreeListings
+	for i, row := range rows {
+		if err := ctx.Err(); err != nil {
+			// The client went away (#8988): nobody will read the listing, so
+			// stop judging rows. Nothing was written, so stopping is free.
+			return nil, nil, nil, fmt.Errorf("the client disconnected; the scan stopped after %d of %d sessions: %w", i, len(rows), err)
+		}
 		if deleting[row.repoID] {
 			if req.ID != "" {
 				// The project warning alone would leave a one-session run with
@@ -319,7 +342,7 @@ func (m *Manager) pruneCandidates(req PruneSessionsRequest, cutoff time.Time) ([
 			}
 			continue
 		}
-		entry, skip, warns := m.pruneVerdict(row.repoID, row.instance, cutoff, false)
+		entry, skip, warns := m.pruneVerdict(row.repoID, row.instance, cutoff, false, &listings)
 		warnings = append(warnings, warns...)
 		if skip != nil {
 			skipped = append(skipped, *skip)
@@ -339,7 +362,7 @@ func (m *Manager) pruneCandidates(req PruneSessionsRequest, cutoff time.Time) ([
 		}
 		return skipped[a].Title < skipped[b].Title
 	})
-	return candidates, skipped, warnings
+	return candidates, skipped, warnings, nil
 }
 
 // pruneGhostRows reports in-scope on-disk rows that never materialized into
@@ -444,7 +467,10 @@ func (m *Manager) pruneGhostRows(req PruneSessionsRequest) ([]PruneSkippedEntry,
 // apply could not delete it while claiming the branch survives (#5136
 // review). Restore the repository first, or remove the directory by hand
 // once its contents are preserved elsewhere.
-func pruneFilesystemRefusal(data session.InstanceData) (head, reason string, identity bool) {
+//
+// listings is the dry-run scan's worktree-listing memo (#8988); apply's
+// under-lock re-judgment passes nil so it lists afresh.
+func pruneFilesystemRefusal(data session.InstanceData, listings *sessiongit.WorktreeListings) (head, reason string, identity bool) {
 	// The identity return answers "is this refusal the worktree-identity
 	// class" — the sentinel the verify probes carry BEFORE its flattening into
 	// the reason string (#8265): `prune --forget-record` serves exactly the
@@ -501,7 +527,7 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string, ide
 		// (#3278), PLUS the occupant's registered branch — the pointer alone
 		// proves only same-repo membership, and a different session's worktree
 		// parked at this recycled path would pass it (#5136 review).
-		if err := sessiongit.VerifyRegisteredWorktreeOccupantBranch(wtPath, repoPath, pruneBranchFor(data)); err != nil {
+		if err := sessiongit.VerifyRegisteredWorktreeOccupantBranch(listings, wtPath, repoPath, pruneBranchFor(data)); err != nil {
 			return "", fmt.Sprintf("%s could not be verified as this session's worktree: %v", wtPath, err), sessiongit.IsWorktreeIdentityMismatch(err)
 		}
 		// Repo+branch+path are still REUSABLE spellings: after the original
@@ -601,6 +627,13 @@ const pruneProbeDeadline = 10 * time.Second
 // run is a pure read — no admission gate beyond manager readiness, matching
 // the other read-only RPCs.
 func (s *controlServer) PruneSessions(req PruneSessionsRequest, resp *PruneSessionsResponse) error {
+	// The control socket is net/rpc, whose handlers get no per-call context, so
+	// a socket client that goes away is not noticed; the HTTP route passes its
+	// request context through pruneSessions instead (#8988).
+	return s.pruneSessions(context.Background(), req, resp)
+}
+
+func (s *controlServer) pruneSessions(ctx context.Context, req PruneSessionsRequest, resp *PruneSessionsResponse) error {
 	if err := s.requireManagerReady(); err != nil {
 		return err
 	}
@@ -614,7 +647,7 @@ func (s *controlServer) PruneSessions(req PruneSessionsRequest, resp *PruneSessi
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
 	}
-	result, err := s.manager.PruneSessions(req)
+	result, err := s.manager.PruneSessionsContext(ctx, req)
 	*resp = result
 	return err
 }

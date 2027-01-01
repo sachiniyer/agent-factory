@@ -181,7 +181,13 @@ func (m *Manager) pruneApply(req PruneSessionsRequest, resp PruneSessionsRespons
 		}
 	}
 
-	candidates, skipped, warnings := m.pruneCandidates(req, resp.ArchivedBefore)
+	// The plan is a preview like the dry run (a memoized listing included);
+	// pruneApplyOne re-judges each row under its lock before it deletes. An
+	// apply is not stopped by a departed client, so its scan gets no deadline.
+	candidates, skipped, warnings, err := m.pruneCandidates(context.Background(), req, resp.ArchivedBefore)
+	if err != nil {
+		return resp, err
+	}
 	resp.Warnings = warnings
 	for _, c := range candidates {
 		if bound && !only[c.ID] {
@@ -314,7 +320,9 @@ func (m *Manager) pruneApplyOne(c PruneCandidate, cutoff time.Time) (*PrunedEntr
 	}
 
 	// The second judgment IS the first: the same verdict, under the claim.
-	fresh, verdictSkip, _ := m.pruneVerdict(c.RepoID, instance, cutoff, true)
+	// A nil listing memo: this judgment lists the repository afresh, under the
+	// claim, never from the plan's snapshot (#8988).
+	fresh, verdictSkip, _ := m.pruneVerdict(c.RepoID, instance, cutoff, true, nil)
 	if verdictSkip != nil {
 		verdictSkip.ID = c.ID
 		return nil, verdictSkip, nil
