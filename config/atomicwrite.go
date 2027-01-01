@@ -37,7 +37,7 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 
 // AtomicWriteFileRefusingLink is AtomicWriteFile for the files af MANAGES: the
 // bearer token, the daemon PID file, the autostart unit/plist, the
-// editor-origin secret, the VS Code owner record, the upgrade interlock's
+// editor-origin port allocation, the VS Code owner record, the upgrade interlock's
 // executable swap, the auto-update check cache, the event-queue cursor, and the
 // plugin/skill files af regenerates (#3672).
 //

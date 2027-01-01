@@ -640,10 +640,13 @@ func rewriteRefreshURL(h http.Header, prefix string, target *url.URL) {
 // rewriteOriginHeader replaces the browser-facing origin in the request headers that
 // carry one — Origin and Referer — with the upstream target's own.
 //
-// It exists because the per-tab preview origin's HOSTNAME is that tab's credential
-// (#1856), and a header quoting it hands that credential to the untrusted dev server,
-// which will write it into an ordinary request log. Host and X-Forwarded-Host are
-// handled at the call site; these two are the rest of the class.
+// It exists because the tab's browser-facing origin is sensitive: on the retired
+// preview listener the per-tab af<label>.localhost hostname WAS the credential
+// (#1856); on a tab-origin pool port it names the port whose HttpOnly key cookie
+// a same-site browser already holds. Either way a header quoting it hands that
+// address to the untrusted dev server, which will write it into an ordinary
+// request log. Host and X-Forwarded-Host are handled at the call site; these
+// two are the rest of the class.
 //
 // Rewritten, not deleted: an app that checks Origin for CSRF should see the same
 // value it would have seen served directly, and Referer's path/query are ordinary
@@ -652,15 +655,15 @@ func rewriteRefreshURL(h http.Header, prefix string, target *url.URL) {
 // ONLY the tab's OWN origin is rewritten, and that restriction is the whole safety of
 // this function rather than a refinement of it. Rewriting every non-empty Origin
 // LAUNDERS a hostile one: a form POST from http://evil.example (or an `Origin: null`
-// from a sandboxed frame) to a known — or leaked — af<label>.localhost URL would be
+// from a sandboxed frame) to a known — or leaked — tab-origin URL would be
 // delivered to the dev server looking same-origin, defeating the one signal an
-// upstream CSRF guard has. Since this rewrite exists precisely because labels can
-// escape into logs, "the attacker knows the label" is the case it must survive, not
+// upstream CSRF guard has. Since this rewrite exists precisely because origins can
+// escape into logs, "the attacker knows the address" is the case it must survive, not
 // the case it can assume away.
 //
 // A foreign or opaque Origin is therefore passed through UNTOUCHED, so the upstream
 // sees it for what it is and can refuse. It carries no secret of ours: it is the
-// attacker's own origin, not the tab's label.
+// attacker's own origin, not the tab's address.
 func rewriteOriginHeader(h http.Header, target *url.URL, ownOrigin string) {
 	targetOrigin := target.Scheme + "://" + target.Host
 	// Only OUR origin is laundered into the target's; anything else stays as it is.

@@ -75,8 +75,8 @@ import (
 //
 // WHERE. Every TCP listener's control plane: the daemon's web listener and the
 // agent-server (whose Go client has sent application/json with every body since it
-// shipped, and no Origin). Not the preview origin, whose whole path space belongs to
-// the previewed app, and not /v1/webtab/ on the control listener for the same
+// shipped, and no Origin). Not /v1/webtab/ on the control listener or a
+// tab-origin pool port, whose whole path space belongs to the framed app for the same
 // reason: a framed app's own requests come from a sandboxed (opaque-origin) frame —
 // cross-site by definition — and go to the app's dev server or editor, never to an
 // af RPC; that surface keeps its own posture (webtab_isolation.go: the sandbox, a
