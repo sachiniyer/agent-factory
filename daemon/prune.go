@@ -223,7 +223,7 @@ func (m *Manager) PruneSessionsContext(ctx context.Context, req PruneSessionsReq
 	if len(req.Only) > 0 || len(req.ForgetOnly) > 0 {
 		return resp, fmt.Errorf("only binds an --apply to a confirmed plan; it has no meaning on a dry run")
 	}
-	candidates, skipped, warnings, err := m.pruneCandidates(ctx, req, resp.ArchivedBefore)
+	candidates, skipped, warnings, err := m.pruneCandidates(ctx, req, resp.ArchivedBefore, pruneDryRunWorkers)
 	if err != nil {
 		return resp, err
 	}
@@ -248,19 +248,18 @@ var prunePostProbeHook func(*session.Instance)
 //
 // ctx ends the scan early when the caller stops waiting for it; the error is
 // then ctx's and the other results are nil.
-func (m *Manager) pruneCandidates(ctx context.Context, req PruneSessionsRequest, cutoff time.Time) ([]PruneCandidate, []PruneSkippedEntry, []string, error) {
-	type candidateRow struct {
-		repoID   string
-		instance *session.Instance
-	}
-	var rows []candidateRow
+//
+// workers is how many rows are judged at once: pruneDryRunWorkers for the dry
+// run, 1 for apply's plan.
+func (m *Manager) pruneCandidates(ctx context.Context, req PruneSessionsRequest, cutoff time.Time, workers int) ([]PruneCandidate, []PruneSkippedEntry, []string, error) {
+	var rows []pruneRow
 	m.mu.Lock()
 	for key, instance := range m.instances {
 		repoID, _ := splitDaemonInstanceKey(key)
 		if req.RepoID != "" && repoID != req.RepoID || req.ID != "" && instance.ID != req.ID {
 			continue
 		}
-		rows = append(rows, candidateRow{repoID: repoID, instance: instance})
+		rows = append(rows, pruneRow{repoID: repoID, instance: instance})
 	}
 	deleting := make(map[string]bool, len(m.projectDeletes))
 	for repoID := range m.projectDeletes {
@@ -326,29 +325,39 @@ func (m *Manager) pruneCandidates(ctx context.Context, req PruneSessionsRequest,
 	// one per row: every row here is a preview, and apply re-judges each one
 	// under its own lock with a fresh listing before it deletes anything.
 	var listings sessiongit.WorktreeListings
-	for i, row := range rows {
-		if err := ctx.Err(); err != nil {
-			// The client went away (#8988): nobody will read the listing, so
-			// stop judging rows. Nothing was written, so stopping is free.
-			return nil, nil, nil, fmt.Errorf("the client disconnected; the scan stopped after %d of %d sessions: %w", i, len(rows), err)
-		}
+	verdicts := make([]pruneRowVerdict, len(rows))
+	judge := func(i int) {
+		row := rows[i]
 		if deleting[row.repoID] {
 			if req.ID != "" {
 				// The project warning alone would leave a one-session run with
 				// no skip to exit non-zero on, and a cleanup hook would record
 				// the session as done.
-				skipped = append(skipped, PruneSkippedEntry{ID: row.instance.ID, Title: row.instance.Title,
-					RepoID: row.repoID, Reason: fmt.Sprintf("project %s is being deleted", row.repoID)})
+				verdicts[i].skip = &PruneSkippedEntry{ID: row.instance.ID, Title: row.instance.Title,
+					RepoID: row.repoID, Reason: fmt.Sprintf("project %s is being deleted", row.repoID)}
 			}
-			continue
+			return
 		}
-		entry, skip, warns := m.pruneVerdict(row.repoID, row.instance, cutoff, false, &listings)
-		warnings = append(warnings, warns...)
-		if skip != nil {
-			skipped = append(skipped, *skip)
-			continue
+		v := &verdicts[i]
+		v.entry, v.skip, v.warns = m.pruneVerdict(row.repoID, row.instance, cutoff, false, &listings)
+		v.listed = v.skip == nil
+	}
+	judged := runPruneVerdicts(ctx, workers, rows, judge)
+	if err := ctx.Err(); err != nil {
+		// The client went away (#8988): nobody will read the listing, so the
+		// scan stopped judging rows. Nothing was written, so stopping is free.
+		return nil, nil, nil, fmt.Errorf("the client disconnected; the scan stopped after %d of %d sessions: %w", judged, len(rows), err)
+	}
+	// Rows are merged in their enumeration order, whatever order the workers
+	// finished in, so the output is what a serial scan would produce.
+	for _, v := range verdicts {
+		warnings = append(warnings, v.warns...)
+		switch {
+		case v.skip != nil:
+			skipped = append(skipped, *v.skip)
+		case v.listed:
+			candidates = append(candidates, v.entry)
 		}
-		candidates = append(candidates, entry)
 	}
 	sort.Slice(candidates, func(a, b int) bool {
 		if candidates[a].RepoID != candidates[b].RepoID {

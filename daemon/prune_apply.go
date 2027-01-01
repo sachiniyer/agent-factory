@@ -183,8 +183,10 @@ func (m *Manager) pruneApply(req PruneSessionsRequest, resp PruneSessionsRespons
 
 	// The plan is a preview like the dry run (a memoized listing included);
 	// pruneApplyOne re-judges each row under its lock before it deletes. An
-	// apply is not stopped by a departed client, so its scan gets no deadline.
-	candidates, skipped, warnings, err := m.pruneCandidates(context.Background(), req, resp.ArchivedBefore)
+	// apply is not stopped by a departed client, so its scan gets no deadline,
+	// and it judges one row at a time: only the dry run runs verdicts in
+	// parallel (#8988).
+	candidates, skipped, warnings, err := m.pruneCandidates(context.Background(), req, resp.ArchivedBefore, 1)
 	if err != nil {
 		return resp, err
 	}

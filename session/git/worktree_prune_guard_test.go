@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -236,4 +238,37 @@ func TestWorktreeListingsReadsOncePerRepoAndNilReadsFresh(t *testing.T) {
 	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(nil, second, repo, "af/second"),
 		"a nil memo lists afresh and sees the new worktree")
 	assert.Equal(t, 2, reads)
+}
+
+// TestWorktreeListingsIsSafeForConcurrentUse (#8988): the dry run judges rows
+// on several workers sharing one memo; they must list a repository once
+// between them, and every one must get the listing's answer.
+func TestWorktreeListingsIsSafeForConcurrentUse(t *testing.T) {
+	repo := newPruneGuardRepo(t)
+	wt := filepath.Join(tempRoot(t), "wt")
+	require.NoError(t, exec.Command("git", "-C", repo, "worktree", "add", "-b", "af/mine", wt).Run())
+
+	var reads atomic.Int32
+	prev := readWorktreeListing
+	readWorktreeListing = func(repoPath string) ([]byte, error) {
+		reads.Add(1)
+		return prev(repoPath)
+	}
+	t.Cleanup(func() { readWorktreeListing = prev })
+
+	var listings WorktreeListings
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = VerifyRegisteredWorktreeOccupantBranch(&listings, wt, repo, "af/mine")
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	assert.Equal(t, int32(1), reads.Load())
 }

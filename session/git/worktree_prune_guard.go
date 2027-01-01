@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Deletion-boundary guards for `af sessions prune` (#5136 review). Prune
@@ -170,9 +171,12 @@ func WorktreeCommitsBeyondRepo(repoRoot, worktreePath string) (int, error) {
 // remembered too: every row of that repository refuses with the same error
 // instead of retrying a listing that already hit its deadline.
 //
-// The zero value is ready to use; it is not safe for concurrent use. A nil
-// *WorktreeListings reads a fresh listing on every call.
+// The zero value is ready to use and safe for concurrent use: the dry run
+// judges rows on several workers, and the first to need a repository lists it
+// while the others wait for that one answer. A nil *WorktreeListings reads a
+// fresh listing on every call.
 type WorktreeListings struct {
+	mu     sync.Mutex
 	byRepo map[string]worktreeListing
 }
 
@@ -185,6 +189,11 @@ func (l *WorktreeListings) list(repoPath string) ([]byte, error) {
 	if l == nil {
 		return readWorktreeListing(repoPath)
 	}
+	// Held across the read, so concurrent callers never list one repository
+	// twice; a scan touches few repositories, so serializing their first
+	// listings costs nothing that matters.
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if got, ok := l.byRepo[repoPath]; ok {
 		return got.out, got.err
 	}
