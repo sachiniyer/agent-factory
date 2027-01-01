@@ -304,13 +304,12 @@ func (cs *controlServer) serveWebTabPort(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	editorPortServe(cs, w, r, webTabRoute{
-		sessionID:     sid,
-		tabID:         tabID,
-		prefix:        "",
-		escapedRest:   escaped,
-		rest:          rest,
-		previewOrigin: true,
-		poolPort:      true,
+		sessionID:   sid,
+		tabID:       tabID,
+		prefix:      "",
+		escapedRest: escaped,
+		rest:        rest,
+		poolPort:    true,
 	})
 }
 

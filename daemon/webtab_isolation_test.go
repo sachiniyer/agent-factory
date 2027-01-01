@@ -130,7 +130,7 @@ func TestWorkspaceIsolation_MirrorRefusesARelayedEditor(t *testing.T) {
 	// because the fake backend has no editor relay) — it is not the mirror's refusal.
 	own := httptest.NewRecorder()
 	cs.serveWebTabRoute(own, httptest.NewRequest(http.MethodGet, "/", nil), webTabRoute{
-		sessionID: inst.ID, tabID: "tab-editor", previewOrigin: true,
+		sessionID: inst.ID, tabID: "tab-editor", poolPort: true,
 	})
 	assert.NotContains(t, own.Body.String(), "only on an")
 }
@@ -157,13 +157,13 @@ func TestEditorPathKeepsItsOrigin(t *testing.T) {
 
 func TestWorkspaceSandboxPolicyMatrix(t *testing.T) {
 	mirror := webTabRoute{rest: "x", escapedRest: "x"}
-	own := webTabRoute{rest: "x", escapedRest: "x", previewOrigin: true}
+	own := webTabRoute{rest: "x", escapedRest: "x", poolPort: true}
 	assert.Equal(t, mirrorSandboxCSP, workspaceSandboxPolicy(mirror, session.TabKindWeb))
-	assert.Empty(t, workspaceSandboxPolicy(own, session.TabKindWeb), "a per-tab preview origin keeps its origin")
-	for _, route := range []webTabRoute{{}, {previewOrigin: true}, {rest: "static/x.js", escapedRest: "static/x.js"}} {
+	assert.Empty(t, workspaceSandboxPolicy(own, session.TabKindWeb), "a web tab's pool port keeps its origin")
+	for _, route := range []webTabRoute{{}, {poolPort: true}, {rest: "static/x.js", escapedRest: "static/x.js"}} {
 		assert.Empty(t, workspaceSandboxPolicy(route, session.TabKindVSCode), "the workbench keeps its origin: %+v", route)
 	}
-	for _, route := range []webTabRoute{mirror, own, {rest: "proxy/3000/", escapedRest: "PROXY/3000/", previewOrigin: true}} {
+	for _, route := range []webTabRoute{mirror, own, {rest: "proxy/3000/", escapedRest: "PROXY/3000/", poolPort: true}} {
 		assert.Equal(t, mirrorSandboxCSP, workspaceSandboxPolicy(route, session.TabKindVSCode),
 			"anything but the workbench is sandboxed on every route: %+v", route)
 	}
@@ -173,7 +173,7 @@ func TestWorkspaceSandboxPolicyMatrix(t *testing.T) {
 func TestConfineOriginHeaders(t *testing.T) {
 	const prefix = "/v1/webtab/s1/t1"
 	mirror := webTabRoute{prefix: prefix}
-	own := webTabRoute{previewOrigin: true}
+	own := webTabRoute{poolPort: true}
 	run := func(route webTabRoute, kind session.TabKind, set map[string]string) http.Header {
 		h := http.Header{}
 		for k, v := range set {
@@ -185,11 +185,8 @@ func TestConfineOriginHeaders(t *testing.T) {
 	wipe := map[string]string{"Clear-Site-Data": `"storage", "cookies"`}
 	assert.Empty(t, run(mirror, session.TabKindWeb, wipe).Get("Clear-Site-Data"), "the web UI's origin")
 	assert.Empty(t, run(mirror, session.TabKindVSCode, wipe).Get("Clear-Site-Data"), "the web UI's origin")
-	assert.Empty(t, run(own, session.TabKindVSCode, wipe).Get("Clear-Site-Data"), "an editor's origin belongs to the editor")
-	assert.NotEmpty(t, run(own, session.TabKindWeb, wipe).Get("Clear-Site-Data"), "a web tab's own preview origin is the app's")
-	port := webTabRoute{previewOrigin: true, poolPort: true}
-	assert.Empty(t, run(port, session.TabKindVSCode, wipe).Values("Clear-Site-Data"), "an editor's port belongs to the editor")
-	assert.Equal(t, `"storage"`, run(port, session.TabKindWeb, wipe).Get("Clear-Site-Data"), "a tab port keeps per-origin types")
+	assert.Empty(t, run(own, session.TabKindVSCode, wipe).Values("Clear-Site-Data"), "an editor's port belongs to the editor")
+	assert.Equal(t, `"storage"`, run(own, session.TabKindWeb, wipe).Get("Clear-Site-Data"), "a tab port keeps per-origin types")
 
 	// The scope is set to EXACTLY the tab's prefix, whatever the app asked for — a
 	// computed value cannot be clamped safely (a browser reads "\" as "/" where
@@ -199,7 +196,7 @@ func TestConfineOriginHeaders(t *testing.T) {
 		assert.Equal(t, prefix+"/", got, "Service-Worker-Allowed %q is forced to the tab prefix", value)
 	}
 	assert.Empty(t, run(mirror, session.TabKindWeb, nil).Values("Service-Worker-Allowed"), "nothing is added")
-	// A web tab's own preview origin is the app's to scope; it is left alone there.
+	// A web tab's pool port is the app's to scope; it is left alone there.
 	assert.Equal(t, "/", run(own, session.TabKindWeb, map[string]string{"Service-Worker-Allowed": "/"}).Get("Service-Worker-Allowed"))
 }
 
@@ -504,7 +501,7 @@ func TestWorkspaceIsolation_EditorWebSocketOnlyFromItsOwnOrigin(t *testing.T) {
 }
 
 // Rule 4 holds on an editor's OWN origin too (an editor-origin port reaches the
-// same core with previewOrigin set): there it
+// same core with poolPort set): there it
 // protects the editor from a page on any other origin, the browser's other tabs
 // included.
 func TestWorkspaceIsolation_EditorWebSocketRuleOnItsOwnOrigin(t *testing.T) {
@@ -519,7 +516,7 @@ func TestWorkspaceIsolation_EditorWebSocketRuleOnItsOwnOrigin(t *testing.T) {
 		req.Header.Set("Upgrade", "websocket")
 		req.Header.Set("Origin", origin)
 		rec := httptest.NewRecorder()
-		cs.serveWebTabRoute(rec, req, webTabRoute{sessionID: id, tabID: tabID, escapedRest: "ws", rest: "ws", previewOrigin: true})
+		cs.serveWebTabRoute(rec, req, webTabRoute{sessionID: id, tabID: tabID, escapedRest: "ws", rest: "ws", poolPort: true})
 		return rec
 	}
 	const refusal = "editor accepts connections only from its own page"

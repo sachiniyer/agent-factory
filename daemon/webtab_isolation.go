@@ -18,10 +18,10 @@ import (
 // same-origin check the daemon makes (the cross-site guard admits it as its own).
 // So anything a workspace serves there — a dev server's page, a file from the
 // worktree, an editor relayed from a sandbox — must not execute script as that
-// origin. Rules 1 and 2 are judged on the mirror only (route.previewOrigin is
-// false): the per-tab preview origin and the editor-origin ports are separate
-// origins by construction. Rules 3 and 4 protect the EDITOR, whose origin is worth
-// as much as a terminal, so they hold on every route that serves one.
+// origin. Rules 1 and 2 are judged on the mirror only (route.poolPort is false):
+// the pool ports are separate origins by construction. Rules 3 and 4 protect the
+// EDITOR, whose origin is worth as much as a terminal, so they hold on every
+// route that serves one.
 //
 //  1. Every mirrored WEB-tab response carries a CSP sandbox (mirrorSandboxCSP),
 //     the same flags the web client puts on the mirror's iframe and no
@@ -127,13 +127,13 @@ import (
 const mirrorSandboxCSP = "sandbox allow-scripts allow-forms allow-popups allow-modals"
 
 // workspaceSandboxPolicy is the CSP the proxy adds to a response, or "" for none:
-// rule 1 for a web tab on the mirror (a web tab's own preview origin is separate
-// from everything else by design and keeps a real origin), and rule 3 for every
+// rule 1 for a web tab on the mirror (a web tab's pool port is separate from
+// everything else by design and keeps a real origin), and rule 3 for every
 // editor path outside the workbench, on any route.
 func workspaceSandboxPolicy(route webTabRoute, kind session.TabKind) string {
 	switch kind {
 	case session.TabKindWeb:
-		if !route.previewOrigin {
+		if !route.poolPort {
 			return mirrorSandboxCSP
 		}
 	case session.TabKindVSCode:
@@ -190,10 +190,10 @@ var editorProductSegment = regexp.MustCompile(`^[a-z]+-(?:[0-9a-f]{7,64}|dev)$`)
 
 // confineOriginHeaders is rule 5 on one upstream response.
 func confineOriginHeaders(h http.Header, route webTabRoute, kind session.TabKind) {
-	if !(route.previewOrigin && kind == session.TabKindWeb) {
-		h.Del("Clear-Site-Data")
-	} else if route.poolPort {
+	if route.poolPort && kind == session.TabKindWeb {
 		confineClearSiteData(h)
+	} else {
+		h.Del("Clear-Site-Data")
 	}
 	if route.prefix != "" && len(h.Values("Service-Worker-Allowed")) > 0 {
 		// Set the scope to exactly the tab's prefix — never a value computed from the

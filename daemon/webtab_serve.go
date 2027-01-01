@@ -34,8 +34,8 @@ type webTabRoute struct {
 	sessionID string
 	tabID     string
 	// prefix is the browser-visible path every URL of this tab sits under, with NO
-	// trailing slash: "/v1/webtab/<sid>/<tid>" on the app origin, "" on a per-tab
-	// preview origin. It is what upstream Set-Cookie paths, Location headers and
+	// trailing slash: "/v1/webtab/<sid>/<tid>" on the app origin, "" on a pool
+	// port. It is what upstream Set-Cookie paths, Location headers and
 	// Refresh URLs are re-scoped under, and what an editor is told through
 	// X-Forwarded-Prefix.
 	prefix string
@@ -49,24 +49,23 @@ type webTabRoute struct {
 	// yields. The ".." check runs on this because an ENCODED %2E%2E%2F is what
 	// ServeMux does not clean, and it decodes into exactly this view.
 	rest string
-	// previewOrigin marks a request served on the tab's OWN origin (#1856 step 3b),
-	// where the app owns the whole path space and no other origin may read it. It is
-	// an explicit flag rather than a prefix=="" test because three behaviors turn on
-	// it and none of them is really about the prefix being empty:
+	// poolPort marks a request served on the tab's OWN origin, a tab_origin_ports
+	// pool port (an editor's or, since #8816, a web tab's), where the app owns the
+	// whole path space and no other origin may read it. It is an explicit flag
+	// rather than a prefix=="" test because several behaviors turn on it and none
+	// of them is really about the prefix being empty:
 	//
 	//   - no mirror-root redirect: "/" is the APP's root here, not a place to bounce
 	//     back to the target's path;
 	//   - upstream CORS headers are stripped, so a dev server cannot hand another
 	//     tab's origin permission to read it;
 	//   - X-Forwarded-Host, Origin and Referer are rewritten to the target's, so the
-	//     dev server sees the address it would have seen served directly.
-	previewOrigin bool
-	// poolPort marks a request served on a tab_origin_ports pool port (an editor's
-	// or, since #8816, a web tab's). Pool ports share one hostname, so every other
-	// port is the same SITE to the browser; each proxied answer therefore carries
-	// Cross-Origin-Resource-Policy: same-origin, so a page on another port cannot
-	// load it as a script or image where fetch metadata is missing (see
-	// poolPortCrossOriginRefusal for the request half).
+	//     dev server sees the address it would have seen served directly;
+	//   - pool ports share one hostname, so every other port is the same SITE to
+	//     the browser; each proxied answer therefore carries
+	//     Cross-Origin-Resource-Policy: same-origin, so a page on another port
+	//     cannot load it as a script or image where fetch metadata is missing (see
+	//     poolPortCrossOriginRefusal for the request half).
 	poolPort bool
 }
 
@@ -160,9 +159,8 @@ func (cs *controlServer) webTabProxyHandler(w http.ResponseWriter, r *http.Reque
 // links for itself. Here the value decides IDENTITY, and a client-settable input
 // deciding identity is a bypass in both directions: send `X-Forwarded-Proto: https`
 // and the browser's real `Origin: http://…` stops matching, so the tab's own header
-// is misread as foreign and forwarded verbatim — leaking the capability label this
-// rewrite exists to contain; send the matching https spelling too and a foreign
-// origin gets laundered instead.
+// is misread as foreign and forwarded verbatim; send the matching https spelling
+// too and a foreign origin gets laundered instead.
 //
 // So the scheme comes from the connection alone, never from a header a client can
 // set.
@@ -243,7 +241,7 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			refuseCrossSite(w, r, d)
 			return
 		}
-		if relayed && !route.previewOrigin {
+		if relayed && !route.poolPort {
 			writeVSCodeNoticePage(w, relayedEditorNeedsOwnOrigin)
 			return
 		}
@@ -314,7 +312,7 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			refuseCrossSite(w, r, d)
 			return
 		}
-		if target.RelayedEditor && !route.previewOrigin {
+		if target.RelayedEditor && !route.poolPort {
 			writeVSCodeNoticePage(w, relayedEditorNeedsOwnOrigin)
 			return
 		}
@@ -350,25 +348,24 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 	// path mirrors the upstream path, this is a pure prefix-prepend and the
 	// re-scoped cookie lands on exactly the requests the app scoped it to.
 	//
-	// On a per-tab PREVIEW origin it is empty, and the app's cookies keep their own
-	// paths verbatim — they cannot collide with a sibling tab because the HOST
-	// differs, and rewriteSetCookiePaths drops Domain either way, so a dev server
-	// that tried to set Domain=localhost (which WOULD be shared by every per-tab
-	// origin) is re-scoped to a host-only cookie for its own tab.
+	// On a pool port it is empty, and the app's cookies keep their own paths
+	// verbatim. Cookies are scoped by host, not port, so they are shared with the
+	// other pool ports of the same host (rewriteSetCookiePaths drops Domain and
+	// any cookie named like one of af's own).
 	tabPathPrefix := route.prefix
 
 	// Keep the browser-visible URL mirroring the upstream one: a bare hit on the
 	// tab root is sent to the target's own path, after which every relative URL the
 	// app emits resolves at the right depth on its own.
 	//
-	// MIRRORED ROUTE ONLY. On a per-tab preview origin "/" is the app's REAL root —
+	// MIRRORED ROUTE ONLY. On a pool port "/" is the app's REAL root —
 	// its home link, its fetch("/") — and bouncing that to the target's subpath would
 	// mean the app could never address its own root on an origin it supposedly owns.
 	// The mirror exists to make a prefixed URL resolve at the upstream's depth; with
 	// no prefix the path already IS the upstream path, so there is nothing to mirror.
 	// The client points the initial frame straight at the target's path, so nothing
 	// depends on this redirect there.
-	if route.rest == "" && !route.previewOrigin {
+	if route.rest == "" && !route.poolPort {
 		if dest, ok := mirrorRootRedirect(tabPathPrefix, targetURL, r.URL.RawQuery); ok {
 			http.Redirect(w, r, dest, http.StatusFound)
 			return
@@ -388,9 +385,8 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = targetURL.Scheme
 			pr.Out.URL.Host = targetURL.Host
-			// The upstream Host is the TARGET's, never the browser's. On a per-tab
-			// preview origin that is also what keeps the tab's unguessable host label
-			// off the wire: the dev server is told the address it serves itself on.
+			// The upstream Host is the TARGET's, never the browser's: the dev server
+			// is told the address it serves itself on.
 			pr.Out.Host = targetURL.Host
 			// The browser path mirrors the upstream path, so the remainder under
 			// the tab prefix IS the upstream path: forward it VERBATIM, in the
@@ -425,8 +421,8 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// per-SESSION editor is reached under a DIFFERENT prefix per tab index.
 			// This header is per-request, so it composes with a shared editor.
 			//
-			// Set only for a vscode tab, and only when there IS a prefix: on a per-tab
-			// preview origin the editor already owns the root, and announcing an empty
+			// Set only for a vscode tab, and only when there IS a prefix: on a pool
+			// port the editor already owns the root, and announcing an empty
 			// prefix would only invite an upstream to build "" -relative URLs. For a
 			// web tab the target is an arbitrary dev server, and a framework that
 			// honored this header would start rewriting its URLs — a behavior change to
@@ -479,45 +475,30 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			if requestIsHTTPS(pr.In) {
 				pr.Out.Header.Set("X-Forwarded-Proto", "https")
 			}
-			// SetXForwarded copies the INBOUND Host into X-Forwarded-Host — and on a
-			// per-tab preview origin that host is the unguessable label that IS the
-			// tab's credential. Forwarding it would hand the capability to the very
-			// dev server the origin exists to contain, where any request log keeps it.
-			// pr.Out.Host is already the target's; this makes the header agree with it,
-			// which is also the honest answer (it is the host the app serves itself on).
-			// Skipped for a SOCKET-backed target, whose "host" is the dummy
-			// vscode.invalid: rewriting to a name that never reaches a wire would tell
-			// code-server its browser-facing host does not exist, and it validates its
-			// WebSocket upgrade against X-Forwarded-Host — the editor would load and
-			// then fail to connect. The exemption is principled: these rewrites keep a
-			// tab's capability label away from UNTRUSTED repo/agent-controlled content,
-			// and a socket target is a code-server the daemon itself spawned, which
-			// would learn only a label authorizing its own tab. Found on #2743's review;
-			// applied here too, since this PR extends the same rewrite to two more
-			// headers and would otherwise reintroduce it through them.
-			if route.previewOrigin && !target.isServerOwnedEditor() {
+			// SetXForwarded copies the INBOUND Host, the pool port's, into
+			// X-Forwarded-Host. pr.Out.Host is already the target's; this makes the
+			// header agree with it, the host the app serves itself on. Skipped for a
+			// SOCKET-backed target, whose "host" is the dummy vscode.invalid: rewriting
+			// to a name that never reaches a wire would tell code-server its
+			// browser-facing host does not exist, and it validates its WebSocket
+			// upgrade against X-Forwarded-Host — the editor would load and then fail to
+			// connect (#2743's review).
+			if route.poolPort && !target.isServerOwnedEditor() {
 				pr.Out.Header.Set("X-Forwarded-Host", targetURL.Host)
-				// X-Forwarded-Host was one INSTANCE of a class, not the whole of it.
-				// ReverseProxy clones the inbound headers, so every header that carries
-				// the BROWSER-facing origin reaches the dev server verbatim — and on this
-				// route that origin is the tab's unguessable capability label. Origin (on
-				// any non-GET fetch the app makes) and Referer (on essentially every
-				// sub-resource) both carry it, so a dev server that logs requests — Vite,
-				// Django, Rails, all of them by default — writes the credential into its
-				// log file.
-				//
-				// Both are rewritten to the target's own address rather than deleted:
-				// that is what the app would have seen served directly, so an
-				// Origin-checking CSRF guard now agrees with its own Host instead of
-				// seeing a name it does not recognize. Referer keeps its path and query,
-				// since only the origin part is the secret.
+				// ReverseProxy clones the inbound headers, so Origin (on any non-GET
+				// fetch the app makes) and Referer (on essentially every sub-resource)
+				// still carry the pool port's origin. Both are rewritten to the target's
+				// own address rather than deleted: that is what the app would have seen
+				// served directly, so an Origin-checking CSRF guard agrees with its own
+				// Host instead of seeing a name it does not recognize. Referer keeps its
+				// path and query.
 				rewriteOriginHeader(pr.Out.Header, targetURL, requestOwnOrigin(pr.In))
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			// A dev server that sends X-Frame-Options would block its own preview from
 			// framing — on the app origin because the frame is same-origin as the SPA,
-			// and on a per-tab preview origin because the frame is CROSS-origin to it,
+			// and on a pool port because the frame is CROSS-origin to it,
 			// which SAMEORIGIN refuses just as flatly. Strip it (and the
 			// frame-ancestors CSP directive) so the loopback preview always renders —
 			// this only affects the user's own dev server, viewed through their own
@@ -536,13 +517,13 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// stripped (on a web tab's port, kept to per-origin types), Service-Worker-Allowed kept inside the tab's prefix.
 			confineOriginHeaders(resp.Header, route, tabKind)
 			// Cross-tab read isolation is the whole point of the per-tab origin, and it
-			// holds only while NO Access-Control-Allow-Origin comes back. Forcing the
-			// daemon's own allow-list empty (livePosture.previewOrigin) is not enough:
-			// this proxy relays the dev server's response headers, and a dev server
+			// holds only while NO Access-Control-Allow-Origin comes back. The daemon
+			// adds no grant of its own there, but this proxy relays the dev server's
+			// response headers, and a dev server
 			// granting another origin is not exotic. Vite before 6.0.9 (5.4.12, 4.5.6)
 			// sent `Access-Control-Allow-Origin: *` by default, and current Vite's
-			// default still echoes any http(s) origin under *.localhost, which is
-			// every other tab's preview origin. Relayed, such a grant lets tab A's JS
+			// default still echoes any http(s) localhost origin, whatever its port:
+			// every other tab's pool port. Relayed, such a grant lets tab A's JS
 			// read tab B's response, which is exactly the escalation the separate
 			// origin prevents.
 			//
@@ -551,18 +532,16 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// it makes to a THIRD party is that other server's header, not this one's.
 			// The mirrored route is deliberately untouched — it is same-origin with the
 			// SPA and has always relayed these.
-			if route.previewOrigin {
-				stripCORSGrants(resp.Header)
-			}
-			// Set, not added: the upstream's own value would leave two, which a
-			// browser reads as none.
 			if route.poolPort {
+				stripCORSGrants(resp.Header)
+				// Set, not added: the upstream's own value would leave two, which a
+				// browser reads as none.
 				resp.Header.Set("Cross-Origin-Resource-Policy", "same-origin")
 			}
 			// On the mirror, a page's own CORS request answered without a grant for
 			// its opaque origin has just failed in the browser; say so to the web
 			// tab (#8816, webtab_blocked.go). The response is relayed unchanged.
-			if !route.previewOrigin && tabKind == session.TabKindWeb && resp.Request != nil &&
+			if !route.poolPort && tabKind == session.TabKindWeb && resp.Request != nil &&
 				opaqueCORSRequest(resp.Request.Header) && !corsAdmitsOpaque(resp.Header) {
 				cs.manager.noteWebTabBlocked(route.sessionID, route.tabID)
 			}
