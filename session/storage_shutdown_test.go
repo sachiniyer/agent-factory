@@ -265,7 +265,9 @@ func TestShutdownCheckpointKeepsLoadedRowsInTheirFileWhenGitFails(t *testing.T) 
 // pinned still resolves as before.
 func TestStorageKeyOfALoadedRowIsItsFile(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-	gitRepo := t.TempDir()
+	// Git reports the resolved root, and macOS temp dirs sit behind a symlink (#8984).
+	gitRepo, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	require.NoError(t, exec.Command("git", "init", "-q", gitRepo).Run())
 	sub := filepath.Join(gitRepo, "sub")
 	require.NoError(t, os.MkdirAll(sub, 0o755))
