@@ -149,8 +149,16 @@ func (m *home) clampSelectionTab() {
 // the pane without touching the selection, and because selectionChanged
 // re-enters on every preview tick, it also re-fires once a restored instance
 // leaves a transient status (#1099 play-test).
+//
+// paneLostToPrune (#8981) re-opens it for the cursor's own row after
+// pruneDeadPanes emptied the workspace: those panes were not hidden, so the
+// workspace is not the user's choice of empty. No fallback row there — only a
+// selected session gets the pane.
 func (m *home) maybeAutoOpenInitialPane(selected *session.Instance) {
-	if m.initialPaneOpened || m.store.NumOpenPanes() > 0 {
+	if m.store.NumOpenPanes() > 0 {
+		return
+	}
+	if m.initialPaneOpened && (!m.paneLostToPrune || selected == nil) {
 		return
 	}
 	if selected == nil {
@@ -159,7 +167,9 @@ func (m *home) maybeAutoOpenInitialPane(selected *session.Instance) {
 			return
 		}
 	}
-	if selected.HasInFlightOp() {
+	// A row pruneDeadPanes would close (an archived one) gets no pane: it would
+	// only be pruned again on the same refresh.
+	if selected.HasInFlightOp() || !m.paneCanRender(selected) {
 		return
 	}
 	m.initialPaneOpened = true

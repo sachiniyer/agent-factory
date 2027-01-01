@@ -60,6 +60,7 @@ func (m *home) openPaneWindow(instance *session.Instance, tab int) *store.OpenPa
 	w.SetRegion(layout.PaneRegion(p.ID()))
 	w.SetZoneRegistry(m.zones)
 	m.paneWindows[p.ID()] = w
+	m.paneLostToPrune = false
 	return p
 }
 
@@ -369,16 +370,31 @@ func (m *home) closePaneWindow(p *store.OpenPane) {
 // EVERY archive path — the TUI `a` verb and a CLI `af sessions archive` mirrored
 // by the reconcile — since panesRefresh runs this on selection changes and
 // reconciles. Reports whether anything closed; callers relayout on true.
+//
+// A prune that empties the workspace sets paneLostToPrune (#8981). The user
+// did not hide those panes — a kill or archive, often from the CLI or the web,
+// took them — and the tree's preview can only borrow an open pane, so without
+// one the cursor's new row, and every j/k after it, rendered "No panes". The
+// next selectionChanged (the same one j/k runs) opens the cursor's row through
+// maybeAutoOpenInitialPane.
 func (m *home) pruneDeadPanes() bool {
 	pruned := false
 	for _, p := range append([]*store.OpenPane(nil), m.store.OpenPanes()...) {
-		inst := p.Instance()
-		if !m.store.ContainsInstance(inst) || (inst != nil && inst.GetLiveness() == session.LiveArchived) {
+		if !m.paneCanRender(p.Instance()) {
 			m.closePaneWindow(p)
 			pruned = true
 		}
 	}
+	if pruned && m.store.NumOpenPanes() == 0 {
+		m.paneLostToPrune = true
+	}
 	return pruned
+}
+
+// paneCanRender reports whether a pane bound to inst survives pruneDeadPanes:
+// the instance is still in the projection and not archived.
+func (m *home) paneCanRender(inst *session.Instance) bool {
+	return m.store.ContainsInstance(inst) && (inst == nil || inst.GetLiveness() != session.LiveArchived)
 }
 
 // tabSlotKey is a tab's identity captured for one reconcile slot: its stable id
