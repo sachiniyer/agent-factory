@@ -87,14 +87,25 @@ func TestRunPruneVerdicts_StopsWhenTheContextEnds(t *testing.T) {
 // parallel verdicts produce exactly the listing a one-at-a-time scan does —
 // same candidates, same skips, same order.
 func TestPruneSessions_ParallelDryRunMatchesASerialScan(t *testing.T) {
-	manager, repoID, repoPath, _, _ := seedPrunableArchive(t, "par-0")
-	for i := 1; i < 6; i++ {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	var titles []string
+	wtPaths := map[string]string{}
+	insts := map[string]*session.Instance{}
+	for i := 0; i < 6; i++ {
 		title := fmt.Sprintf("par-%d", i)
-		inst, wtPath := registerArchivable(t, manager, repoID, repoPath, title)
+		titles = append(titles, title)
+		insts[title], wtPaths[title] = registerArchivable(t, manager, repoID, repoPath, title)
+	}
+	// registerArchivable writes a one-row disk seed each time, and the
+	// refreshLocked inside ArchiveSession drops in-memory rows missing from
+	// disk — so without one combined seed each archive would drop the rows
+	// archived before it (see archive_parent_projection_test.go).
+	seedDiskInstances(t, repoID, repoPath, titles...)
+	for i, title := range titles {
 		if i%2 == 0 {
-			commitFixtureDirty(t, wtPath) // odd rows stay dirty and are refused
+			commitFixtureDirty(t, wtPaths[title]) // odd rows stay dirty and are refused
 		}
-		inst.SetBackend(&recoverFakeBackend{FakeBackend: session.NewFakeBackend()})
+		insts[title].SetBackend(&recoverFakeBackend{FakeBackend: session.NewFakeBackend()})
 		_, _, err := manager.ArchiveSession(ArchiveSessionRequest{Title: title, RepoID: repoID})
 		require.NoError(t, err)
 	}
@@ -106,8 +117,17 @@ func TestPruneSessions_ParallelDryRunMatchesASerialScan(t *testing.T) {
 	require.NoError(t, err)
 	sc, ss, sw, err := manager.pruneCandidates(context.Background(), req, cutoff, 1)
 	require.NoError(t, err)
-	assert.Len(t, pc, 3)
-	assert.Len(t, ps, 3)
+
+	var candTitles, skipTitles []string
+	for _, c := range pc {
+		candTitles = append(candTitles, c.Title)
+	}
+	for _, s := range ps {
+		skipTitles = append(skipTitles, s.Title)
+		assert.Contains(t, s.Reason, "dirty.txt", "%s was refused for another reason", s.Title)
+	}
+	require.Equal(t, []string{"par-0", "par-2", "par-4"}, candTitles, "skipped: %+v", ps)
+	require.Equal(t, []string{"par-1", "par-3", "par-5"}, skipTitles)
 	assert.Equal(t, sc, pc)
 	assert.Equal(t, ss, ps)
 	assert.ElementsMatch(t, sw, pw)
