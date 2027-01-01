@@ -59,11 +59,19 @@ func runPruneVerdicts(ctx context.Context, workers int, rows []pruneRow, judge f
 			}
 		}()
 	}
+dispatch:
 	for _, i := range parallel {
+		// A departed client stops the hand-out at once, even while every
+		// worker is still inside a bounded probe. The Err check comes first
+		// because select picks at random when a worker is also ready.
 		if ctx.Err() != nil {
 			break
 		}
-		work <- i
+		select {
+		case work <- i:
+		case <-ctx.Done():
+			break dispatch
+		}
 	}
 	close(work)
 	wg.Wait()

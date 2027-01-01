@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 )
@@ -96,17 +98,23 @@ func TestPruneSessions_ParallelDryRunMatchesASerialScan(t *testing.T) {
 		titles = append(titles, title)
 		insts[title], wtPaths[title] = registerArchivable(t, manager, repoID, repoPath, title)
 	}
-	// registerArchivable writes a one-row disk seed each time, and the
-	// refreshLocked inside ArchiveSession drops in-memory rows missing from
-	// disk — so without one combined seed each archive would drop the rows
-	// archived before it (see archive_parent_projection_test.go).
-	seedDiskInstances(t, repoID, repoPath, titles...)
+	// registerArchivable writes a one-row disk seed each time, replacing the
+	// whole list, and the refreshLocked inside ArchiveSession drops in-memory
+	// rows missing from disk — so without one combined seed each archive would
+	// drop the rows archived before it. Write all six once, with their ids.
+	rows := make([]session.InstanceData, len(titles))
+	for i, title := range titles {
+		rows[i] = session.InstanceData{ID: insts[title].ID, Title: title, Path: repoPath, Status: session.Running}
+	}
+	seeded, err := json.Marshal(rows)
+	require.NoError(t, err)
+	require.NoError(t, config.LoadState().SaveInstances(repoID, seeded))
 	for i, title := range titles {
 		if i%2 == 0 {
 			commitFixtureDirty(t, wtPaths[title]) // odd rows stay dirty and are refused
 		}
 		insts[title].SetBackend(&recoverFakeBackend{FakeBackend: session.NewFakeBackend()})
-		_, _, err := manager.ArchiveSession(ArchiveSessionRequest{Title: title, RepoID: repoID})
+		_, _, err = manager.ArchiveSession(ArchiveSessionRequest{Title: title, RepoID: repoID})
 		require.NoError(t, err)
 	}
 	time.Sleep(5 * time.Millisecond)
