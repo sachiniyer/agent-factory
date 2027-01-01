@@ -164,7 +164,11 @@ func writeMigrationReport(w io.Writer, result *config.MigrationResult) {
 			fmt.Fprintf(w, "  %s → %s\n", migrated.From, migrated.To)
 		}
 		for _, removed := range result.Removed {
-			fmt.Fprintf(w, "  %s → removed · the feature is gone (#8247); the key was inert\n", removed)
+			issue := "#8247" // the root agent
+			if strings.HasSuffix(removed, "preview_listen_addr") {
+				issue = "#8972"
+			}
+			fmt.Fprintf(w, "  %s → removed · the feature is gone (%s); the key was inert\n", removed, issue)
 		}
 		// The summary goes ABOVE the diff, not below it. A moved key renders as a
 		// removed line and an added one, and the surrounding lines can shift with
