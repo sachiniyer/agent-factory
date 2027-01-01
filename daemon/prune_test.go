@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -498,7 +499,7 @@ func TestPruneFilesystemRefusal_BareCloneExistingBranchIsCandidate(t *testing.T)
 			WorktreePath: filepath.Join(t.TempDir(), "archived-worktree-gone-out-of-band"),
 		},
 	}
-	_, refusal, _ := pruneFilesystemRefusal(data)
+	_, refusal, _ := pruneFilesystemRefusal(data, nil)
 	assert.Empty(t, refusal,
 		"a bare origin whose branch exists must list as reclaimable, not refuse as 'branch missing'")
 }
@@ -521,7 +522,7 @@ func TestPruneFilesystemRefusal_BareCloneMissingBranchRefuses(t *testing.T) {
 			WorktreePath: filepath.Join(t.TempDir(), "archived-worktree-gone-out-of-band"),
 		},
 	}
-	_, refusal, _ := pruneFilesystemRefusal(data)
+	_, refusal, _ := pruneFilesystemRefusal(data, nil)
 	assert.Contains(t, refusal, "recovery branch",
 		"a bare origin whose branch is gone must still refuse, not list as reclaimable")
 }
@@ -692,4 +693,21 @@ func TestPruneSessions_EmptyRunMarshalsCandidatesAsArray(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(payload), `"candidates":[]`,
 		"an empty run must serialize the required array, not null")
+}
+
+// TestPruneSessions_DryRunStopsWhenTheClientIsGone (#8988): a dry run whose
+// caller's context has ended judges no rows and says why, instead of scanning
+// on for a client that will never read the answer.
+func TestPruneSessions_DryRunStopsWhenTheClientIsGone(t *testing.T) {
+	manager, repoID, _, _, _ := seedPrunableArchive(t, "client-gone")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	judged := false
+	prunePostProbeHook = func(*session.Instance) { judged = true }
+	t.Cleanup(func() { prunePostProbeHook = nil })
+
+	_, err := manager.PruneSessionsContext(ctx, pruneReq(repoID))
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "the scan stopped after 0 of")
+	assert.False(t, judged, "no row is judged once the client is gone")
 }

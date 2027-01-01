@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Deletion-boundary guards for `af sessions prune` (#5136 review). Prune
@@ -95,7 +96,11 @@ func WorktreeDirtyEntries(worktreePath string) (int, []string, error) {
 // deleting it would destroy another session's checkout (#5136 Codex round 2).
 // An empty expectedBranch means the record carries no branch to bind; the
 // repo-level binding alone then decides, as before.
-func VerifyRegisteredWorktreeOccupantBranch(worktreePath, repoPath, expectedBranch string) error {
+//
+// listings, when non-nil, supplies the repository's worktree listing from a
+// scan-wide memo instead of a fresh `git worktree list` — see WorktreeListings.
+// Pass nil wherever the answer gates a deletion.
+func VerifyRegisteredWorktreeOccupantBranch(listings *WorktreeListings, worktreePath, repoPath, expectedBranch string) error {
 	if err := VerifyRegisteredWorktreeOccupant(worktreePath, repoPath); err != nil {
 		return err
 	}
@@ -103,7 +108,7 @@ func VerifyRegisteredWorktreeOccupantBranch(worktreePath, repoPath, expectedBran
 	if expectedBranch == "" {
 		return nil
 	}
-	out, err := runBoundedWorktreeGit(repoPath, false, "--no-optional-locks", "worktree", "list", "--porcelain", "-z")
+	out, err := listings.list(repoPath)
 	if err != nil {
 		return fmt.Errorf("could not list %s's worktrees to bind the occupant's branch: %w", repoPath, err)
 	}
@@ -153,4 +158,54 @@ func WorktreeCommitsBeyondRepo(repoRoot, worktreePath string) (int, error) {
 		return 0, fmt.Errorf("could not parse commit count for %s: %w", worktreePath, err)
 	}
 	return n, nil
+}
+
+// WorktreeListings memoizes one `git worktree list --porcelain -z` per
+// repository for a read-only scan (#8988). The listing walks every registered
+// worktree, so reading it once per judged row made a prune dry run cost rows ×
+// worktrees: about 40 ms a row in a repository with 1,000 worktrees, a third of
+// the verdict. A memoized listing is a snapshot taken when the scan first
+// needs the repository, so it is only fit for answers that are re-judged before
+// anything irreversible happens — the dry run, and apply's plan, which
+// re-judges every row under its own lock with a nil memo. A failed listing is
+// remembered too: every row of that repository refuses with the same error
+// instead of retrying a listing that already hit its deadline.
+//
+// The zero value is ready to use and safe for concurrent use: the dry run
+// judges rows on several workers, and the first to need a repository lists it
+// while the others wait for that one answer. A nil *WorktreeListings reads a
+// fresh listing on every call.
+type WorktreeListings struct {
+	mu     sync.Mutex
+	byRepo map[string]worktreeListing
+}
+
+type worktreeListing struct {
+	out []byte
+	err error
+}
+
+func (l *WorktreeListings) list(repoPath string) ([]byte, error) {
+	if l == nil {
+		return readWorktreeListing(repoPath)
+	}
+	// Held across the read, so concurrent callers never list one repository
+	// twice; a scan touches few repositories, so serializing their first
+	// listings costs nothing that matters.
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if got, ok := l.byRepo[repoPath]; ok {
+		return got.out, got.err
+	}
+	out, err := readWorktreeListing(repoPath)
+	if l.byRepo == nil {
+		l.byRepo = map[string]worktreeListing{}
+	}
+	l.byRepo[repoPath] = worktreeListing{out: out, err: err}
+	return out, err
+}
+
+// readWorktreeListing is a var so a test can count the listings a scan reads.
+var readWorktreeListing = func(repoPath string) ([]byte, error) {
+	return runBoundedWorktreeGit(repoPath, false, "--no-optional-locks", "worktree", "list", "--porcelain", "-z")
 }

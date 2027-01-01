@@ -368,7 +368,7 @@ func (s *controlServer) pruneSessionsScoped(ctx context.Context, req PruneSessio
 		req.RepoID = proj.repoID
 		req.All = false
 	}
-	return s.PruneSessions(req, resp)
+	return s.pruneSessions(ctx, req, resp)
 }
 
 // listBackendsScoped is the scoped wrapper for /v1/ListBackends: the repo the

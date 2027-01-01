@@ -178,7 +178,7 @@ func TestVerifyRegisteredWorktreeOccupantBranch_BareLinkedRoot(t *testing.T) {
 	sandboxHome(t)
 	root, _, worktreePath := bareLinkedSessionRepo(t)
 
-	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(worktreePath, root, "af-sess"),
+	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(nil, worktreePath, root, "af-sess"),
 		"the session's own registered worktree must verify through the common dir")
 }
 

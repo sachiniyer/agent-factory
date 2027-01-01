@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/session"
+	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 )
 
 // pruneVerdict is THE judgment on one archived row, used by the dry run to list it
@@ -15,7 +16,10 @@ import (
 //
 // ownClaim is true when the caller already holds the row's killsInFlight claim
 // (apply does); the busy check then ignores that one claim and nothing else.
-func (m *Manager) pruneVerdict(repoID string, instance *session.Instance, cutoff time.Time, ownClaim bool) (PruneCandidate, *PruneSkippedEntry, []string) {
+//
+// listings is the dry-run scan's worktree-listing memo (#8988). Apply passes nil:
+// its judgment must read the repository as it is now, under the row's lock.
+func (m *Manager) pruneVerdict(repoID string, instance *session.Instance, cutoff time.Time, ownClaim bool, listings *sessiongit.WorktreeListings) (PruneCandidate, *PruneSkippedEntry, []string) {
 	var warnings []string
 	data := instance.ToInstanceData()
 	skip := func(reason string) (PruneCandidate, *PruneSkippedEntry, []string) {
@@ -53,7 +57,7 @@ func (m *Manager) pruneVerdict(repoID string, instance *session.Instance, cutoff
 	// deletion-boundary refusals run here, so a foreign-path occupant or a dirty
 	// worktree shows as skipped in the dry run instead of appearing prunable and
 	// refusing only after --apply.
-	head, reason, identity := pruneFilesystemRefusal(data)
+	head, reason, identity := pruneFilesystemRefusal(data, listings)
 	if reason != "" {
 		_, entry, warns := skip(reason)
 		if identity {

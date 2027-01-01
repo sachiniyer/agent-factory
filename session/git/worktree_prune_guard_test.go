@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -185,12 +187,12 @@ func TestVerifyRegisteredWorktreeOccupantBranch(t *testing.T) {
 	wt := filepath.Join(tempRoot(t), "wt")
 	require.NoError(t, exec.Command("git", "-C", repo, "worktree", "add", "-b", "af/mine", wt).Run())
 
-	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(wt, repo, "af/mine"),
+	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(nil, wt, repo, "af/mine"),
 		"the occupant on the recorded branch must verify")
-	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(wt, repo, ""),
+	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(nil, wt, repo, ""),
 		"no recorded branch falls back to the repo-level binding")
 
-	err := VerifyRegisteredWorktreeOccupantBranch(wt, repo, "af/someone-else")
+	err := VerifyRegisteredWorktreeOccupantBranch(nil, wt, repo, "af/someone-else")
 	require.Error(t, err, "a same-repo occupant on a different branch is a different session")
 	assert.Contains(t, err.Error(), "different session")
 
@@ -199,6 +201,74 @@ func TestVerifyRegisteredWorktreeOccupantBranch(t *testing.T) {
 	foreign := newPruneGuardRepo(t)
 	foreignWt := filepath.Join(tempRoot(t), "fwt")
 	require.NoError(t, exec.Command("git", "-C", foreign, "worktree", "add", "-b", "af/x", foreignWt).Run())
-	err = VerifyRegisteredWorktreeOccupantBranch(foreignWt, repo, "af/x")
+	err = VerifyRegisteredWorktreeOccupantBranch(nil, foreignWt, repo, "af/x")
 	assert.Error(t, err, "a foreign repo's worktree must not satisfy the binding")
+}
+
+// TestWorktreeListingsReadsOncePerRepoAndNilReadsFresh (#8988): a scan-wide
+// memo lists each repository once however many rows it judges, and keeps
+// answering from that snapshot — so a worktree added after the listing is not
+// in it — while a nil memo, the one every deletion-gating caller passes, lists
+// afresh on each call and sees the new worktree.
+func TestWorktreeListingsReadsOncePerRepoAndNilReadsFresh(t *testing.T) {
+	repo := newPruneGuardRepo(t)
+	first := filepath.Join(tempRoot(t), "first")
+	require.NoError(t, exec.Command("git", "-C", repo, "worktree", "add", "-b", "af/first", first).Run())
+
+	reads := 0
+	prev := readWorktreeListing
+	readWorktreeListing = func(repoPath string) ([]byte, error) {
+		reads++
+		return prev(repoPath)
+	}
+	t.Cleanup(func() { readWorktreeListing = prev })
+
+	var listings WorktreeListings
+	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(&listings, first, repo, "af/first"))
+	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(&listings, first, repo, "af/first"))
+	assert.Equal(t, 1, reads, "one listing per repository per scan")
+
+	second := filepath.Join(tempRoot(t), "second")
+	require.NoError(t, exec.Command("git", "-C", repo, "worktree", "add", "-b", "af/second", second).Run())
+	err := VerifyRegisteredWorktreeOccupantBranch(&listings, second, repo, "af/second")
+	require.Error(t, err, "the memo answers from the listing it took, which predates the new worktree")
+	assert.True(t, IsWorktreeIdentityMismatch(err))
+	assert.Equal(t, 1, reads)
+
+	require.NoError(t, VerifyRegisteredWorktreeOccupantBranch(nil, second, repo, "af/second"),
+		"a nil memo lists afresh and sees the new worktree")
+	assert.Equal(t, 2, reads)
+}
+
+// TestWorktreeListingsIsSafeForConcurrentUse (#8988): the dry run judges rows
+// on several workers sharing one memo; they must list a repository once
+// between them, and every one must get the listing's answer.
+func TestWorktreeListingsIsSafeForConcurrentUse(t *testing.T) {
+	repo := newPruneGuardRepo(t)
+	wt := filepath.Join(tempRoot(t), "wt")
+	require.NoError(t, exec.Command("git", "-C", repo, "worktree", "add", "-b", "af/mine", wt).Run())
+
+	var reads atomic.Int32
+	prev := readWorktreeListing
+	readWorktreeListing = func(repoPath string) ([]byte, error) {
+		reads.Add(1)
+		return prev(repoPath)
+	}
+	t.Cleanup(func() { readWorktreeListing = prev })
+
+	var listings WorktreeListings
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = VerifyRegisteredWorktreeOccupantBranch(&listings, wt, repo, "af/mine")
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	assert.Equal(t, int32(1), reads.Load())
 }
