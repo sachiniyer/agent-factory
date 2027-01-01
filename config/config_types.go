@@ -632,7 +632,7 @@ type Config struct {
 	//
 	// It DEFAULTS to false and is served ONLY on the daemon's unix control socket,
 	// whose 0600 permissions are the authentication. It is never mounted on the
-	// listen_addr or preview_listen_addr listeners — not behind the bearer token,
+	// listen_addr or tab-origin-pool listeners — not behind the bearer token,
 	// not on loopback, not on any interface (daemon/debug_pprof.go registers the
 	// handlers on the unix listener's chain alone, so there is no route to reach
 	// there). With the key false the endpoint returns the ordinary 404
