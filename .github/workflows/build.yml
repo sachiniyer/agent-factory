@@ -65,7 +65,7 @@ jobs:
     # on linux/amd64 (the native-amd64 signal the issue keeps), and run the other
     # three cells with -short, which skips the testing.Short()-gated E2E/integration
     # tests while still compiling the tree and running the fast unit tests. The
-    # required PR gates (pr.yml Test + Test (macOS), both -race) run the FULL suite
+    # PR Validation Test jobs (pr.yml; -race on Linux) run the FULL suite
     # with no -short, so native E2E/integration coverage is unchanged.
     #
     # -timeout is explicit on both branches: Go's default is 10m PER PACKAGE, and
