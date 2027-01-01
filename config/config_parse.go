@@ -54,13 +54,13 @@ func parseConfigJSON(data []byte, prettyConfigPath string, warnRootAgents, warnS
 		config.Appearance = migratedAppearance(metadata.shape)
 		warnRemovedAutoYes(metadata.shape, "config file "+prettyConfigPath)
 		warnRemovedBacklog(metadata.shape, "config file "+prettyConfigPath)
+		warnRemovedPreviewListenAddr(metadata.shape, "config file "+prettyConfigPath)
 		if warnRootAgents {
 			warnRemovedRootAgent(metadata.shape, "config file "+prettyConfigPath)
 		}
 		warnLegacyConfigAliases(metadata.shape, prettyConfigPath, FormatJSON)
 		normalizeTabOriginPortsPresence(config, metadata.shape)
 	}
-	warnRetiredPreviewListenAddr(config, "config file "+prettyConfigPath)
 
 	// Warn about keys the frozen reader ignores so they are not silently lost
 	// on conversion. The [keys] keymap gets a specific message (it is a real,
@@ -70,7 +70,7 @@ func parseConfigJSON(data []byte, prettyConfigPath string, warnRootAgents, warnS
 		known := knownJSONConfigKeys()
 		for key := range topLevel {
 			switch {
-			case key == "auto_yes" || key == "theme" || key == "appearance" || key == "backlog":
+			case key == "auto_yes" || key == "theme" || key == "appearance" || key == "backlog" || key == "preview_listen_addr":
 				// Compatibility warning emitted above. Do not follow it with the
 				// generic unknown-key warning for the same removed setting.
 			case key == "keys":
@@ -132,9 +132,9 @@ func parseConfigTOML(data []byte, prettyConfigPath string) (*Config, error) {
 		warnRemovedAutoYes(metadata.shape, "config file "+prettyConfigPath)
 		warnRemovedBacklog(metadata.shape, "config file "+prettyConfigPath)
 		warnRemovedRootAgent(metadata.shape, "config file "+prettyConfigPath)
+		warnRemovedPreviewListenAddr(metadata.shape, "config file "+prettyConfigPath)
 		warnLegacyConfigAliases(metadata.shape, prettyConfigPath, FormatTOML)
 	}
-	warnRetiredPreviewListenAddr(config, "config file "+prettyConfigPath)
 	warnUnknownTomlKeys(decodedData, prettyConfigPath)
 
 	return validateConfig(config, prettyConfigPath, true)
@@ -195,7 +195,7 @@ func warnUnknownTomlKeys(data []byte, prettyConfigPath string) {
 	}
 	for _, keyErr := range strictErr.Errors {
 		key := keyErr.Key()
-		if removedAutoYesKeyPath(key) || removedBacklogKeyPath(key) || (len(key) > 0 && key[0] == "theme") {
+		if removedAutoYesKeyPath(key) || removedBacklogKeyPath(key) || removedPreviewListenAddrKeyPath(key) || (len(key) > 0 && key[0] == "theme") {
 			// Compatibility warning emitted by parseConfigTOML. Avoid a second,
 			// generic warning that loses the migration recipe.
 			continue
@@ -232,7 +232,7 @@ func warnUnknownTomlKeys(data []byte, prettyConfigPath string) {
 			continue
 		}
 		for leaf := range table {
-			if configAliasLeaf(section, leaf) {
+			if configAliasLeaf(section, leaf) || removedPreviewListenAddrKey(section+"."+leaf) {
 				continue
 			}
 			log.WarningLog.Printf("config %s: unknown key %q is ignored by this version of af", prettyConfigPath, section+"."+leaf)

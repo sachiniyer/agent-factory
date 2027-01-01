@@ -142,9 +142,6 @@ Settable keys:
   network.allow_unauthenticated_network  true | false  (default false: explicit opt-in that lets a non-loopback
                              listen_addr bind with the token off — the full control API, DeliverPrompt included,
                              is then served unauthenticated to anyone who can reach the address)
-  network.preview_listen_addr  retired: no longer does anything (VS Code tabs use network.tab_origin_ports).
-                             Still accepted for one release, with a warning; remove it with
-                             af config unset network.preview_listen_addr.
   network.tab_origin_ports   port pool for per-tab origins, e.g. "9200-9219" or "9200,9205-9207", or "off" (or "")
                              to turn the pool off. Unset means the default pool: 32 loopback ports in 20000-24799, derived from the AF home
                              and offered only to a web UI opened at localhost or 127.0.0.1. Each session's VS Code editor
@@ -211,7 +208,7 @@ Settable keys:
                              the create names no backend and the repo sets no backend. Explicit only; an
                              unusable value fails the create. Tasks never follow it. Also per project (--project).
 
-Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
+Legacy CLI aliases listen_addr, editor_origin_ports,
 require_token, require_loopback_token, allow_unauthenticated_network,
 cors_allowed_origins, allowed_hosts, docker_mount_agent_credentials,
 ssh_host_key_verification, sandbox_ssh, sandbox_binary, and
@@ -441,7 +438,7 @@ still a present, winning override.
 With --project, unset targets a project's machine-local config (a prj_ id from
 'af projects list', or a path inside a registered repository). Without
 --project, it clears one migrated global setting — a network.* key
-(listen_addr, preview_listen_addr, tab_origin_ports, require_token,
+(listen_addr, tab_origin_ports, require_token,
 require_loopback_token, allow_unauthenticated_network, cors_allowed_origins,
 allowed_hosts) or a backend key (docker.mount_agent_credentials,
 ssh.host_key_verification, sandbox.ssh, sandbox.binary,

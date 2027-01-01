@@ -926,10 +926,9 @@ and later each VS Code tab only, at `http://af<label>.localhost:<port>/`. It no
 longer does anything (#8972): every tab uses a port of the
 [pool](#with-no-setup), else the [shared address](#the-shared-address-and-its-limits).
 
-- A config that still sets the key keeps loading, with a warning in the log, and
-  `af config set` still accepts it, with the same warning. Remove it with
-  `af config unset network.preview_listen_addr`. A later release will stop
-  accepting it.
+- A config that still sets the key keeps loading, with a warning in the log.
+  `af config set` and `af config unset` refuse it; `af config migrate` removes
+  it.
 - Nothing listens on the old preview port any more, so an editor still open or
   bookmarked at an old `af<label>.localhost` address shows the browser's own
   "unable to connect" page. Open the tab from af again.

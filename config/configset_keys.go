@@ -100,10 +100,7 @@ var settableKeySpecs = map[string]settableKeySpec{
 	"network.listen_addr": {kind: cfgString, section: "network", validate: func(_, v string) error {
 		return validateListenAddrValue(v)
 	}},
-	// Retired (#8972): still settable for one release, with a warning, so a
-	// script that sets it keeps working. It binds nothing.
-	"network.preview_listen_addr": {kind: cfgString, section: "network", validate: func(_, v string) error { return validateListenAddrValue(v) }},
-	"network.tab_origin_ports":    {kind: cfgString, section: "network", validate: validateTabOriginPorts},
+	"network.tab_origin_ports": {kind: cfgString, section: "network", validate: validateTabOriginPorts},
 	// A []string written as a single-line TOML array, comma-separated on the CLI
 	// (empty clears it). Each element must be a well-formed browser origin
 	// (scheme://host[:port]); the writer rejects a malformed one eagerly so a typo

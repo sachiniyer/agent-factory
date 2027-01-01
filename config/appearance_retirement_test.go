@@ -196,9 +196,7 @@ func TestPaletteRetirementJSONDoesNotActivateTOMLOnlyKeys(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, first.KeymapOverrides())
 	require.Nil(t, second.KeymapOverrides())
-	require.Equal(t, first.PreviewListenAddr, second.PreviewListenAddr)
 	require.Equal(t, first.RequireToken, second.RequireToken)
-	require.Empty(t, second.PreviewListenAddr)
 	require.False(t, second.RequireToken)
 }
 

@@ -8,6 +8,13 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## `network.preview_listen_addr` is removed (#8979)
+
+- `af config set` and `af config unset` now refuse `network.preview_listen_addr`
+  in either spelling, as they do the other removed keys. A config that still
+  sets it keeps loading, and the daemon starts; the log warns once per file and
+  names `af config migrate`, which deletes the key.
+
 ## The preview listener is gone (#8972)
 
 - `network.preview_listen_addr` no longer does anything. Every VS Code tab now

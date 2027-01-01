@@ -205,3 +205,11 @@ func TestConfigMigrateRendersTheDowngradeCaution(t *testing.T) {
 	assert.Contains(t, out, "network.require_loopback_token")
 	assert.Contains(t, out, "no token")
 }
+
+// The removed network.preview_listen_addr is reported with its own issue.
+func TestConfigMigrateReportsRemovedPreviewListenAddr(t *testing.T) {
+	migrateHome(t, "schema_version = 1\n[network]\npreview_listen_addr = '127.0.0.1:8444'\n")
+	out, err := runConfigMigrate(t)
+	require.NoError(t, err)
+	assert.Contains(t, out, "network.preview_listen_addr → removed · the feature is gone (#8972)")
+}

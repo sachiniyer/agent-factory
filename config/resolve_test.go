@@ -35,6 +35,7 @@ func captureLog(t *testing.T, logger **stdlog.Logger) *logtest.Buffer {
 	t.Helper()
 	resetRemovedAutoYesWarnings()
 	resetRemovedRootAgentWarnings()
+	removedPreviewListenAddrWarned.Clear()
 	resetConfigAliasWarnings()
 	resetShellValueWarnings()
 	resetUnknownTableLeafWarnings()

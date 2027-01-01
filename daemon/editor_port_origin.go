@@ -794,13 +794,12 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		return
 	}
 	editorPortServe(cs, w, r, webTabRoute{
-		sessionID:     sid,
-		tabID:         tabID,
-		prefix:        "",
-		escapedRest:   escaped,
-		rest:          rest,
-		previewOrigin: true,
-		poolPort:      true,
+		sessionID:   sid,
+		tabID:       tabID,
+		prefix:      "",
+		escapedRest: escaped,
+		rest:        rest,
+		poolPort:    true,
 	})
 }
 
