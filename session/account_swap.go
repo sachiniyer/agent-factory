@@ -445,7 +445,7 @@ func (i *Instance) markAccountSwapReplacementPanesStarted() error {
 		i.touchLocked()
 	}
 	if pending.ReplacementStartedAt.IsZero() {
-		pending.ReplacementStartedAt = time.Now().UTC()
+		pending.ReplacementStartedAt = instanceNow().UTC()
 		i.touchLocked()
 	}
 	return nil

@@ -5,7 +5,10 @@ import "time"
 // AttentionOriginSwapUndelivered marks the request the daemon raises when a
 // committed account swap has not delivered its continue message in time
 // (#8999). It is owned like the held-dialog notice: the daemon clears it when
-// the swap ends, and never clears a request without this marker.
+// the swap ends or a usage limit arrives, and never clears a request without
+// this marker. Like a task-mail request, the agent working does not clear it
+// (clearedByWork): work on the row is no proof the message landed. The user
+// dismissing it does.
 const AttentionOriginSwapUndelivered = "swap-undelivered"
 
 // UndeliveredAccountSwap is what the daemon's undelivered-handoff notice reads
@@ -16,6 +19,14 @@ type UndeliveredAccountSwap struct {
 	StartedAt    time.Time
 	// NoticeRaised says the one notice for this swap was already raised.
 	NoticeRaised bool
+	// DeliveryStatus is the swap's recorded delivery verdict, "" for none.
+	DeliveryStatus PromptDeliveryStatus
+}
+
+// DeliveryAmbiguous reports whether the message may already have landed, so
+// the operator can attest delivery instead of resending it.
+func (s UndeliveredAccountSwap) DeliveryAmbiguous() bool {
+	return ambiguousHandoffDelivery(s.DeliveryStatus)
 }
 
 // PendingUndeliveredAccountSwap reports a committed account swap whose
@@ -36,6 +47,7 @@ func (i *Instance) PendingUndeliveredAccountSwap(now time.Time) (UndeliveredAcco
 	return UndeliveredAccountSwap{
 		From: pending.From, To: pending.To, AccountAgent: pending.AccountAgent,
 		StartedAt: pending.ReplacementStartedAt, NoticeRaised: pending.UndeliveredNoticeRaised,
+		DeliveryStatus: pending.MissionDeliveryStatus,
 	}, true
 }
 

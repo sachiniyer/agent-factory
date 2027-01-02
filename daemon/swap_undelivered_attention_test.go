@@ -24,25 +24,28 @@ func TestSwapUndeliveredDecide(t *testing.T) {
 		swap      session.UndeliveredAccountSwap
 		pending   bool
 		limited   bool
+		dead      bool
 		attention *session.Attention
 		now       time.Time
 		want      swapUndeliveredAction
 	}{
-		{"no swap, nothing of ours", session.UndeliveredAccountSwap{}, false, false, nil, due, swapUndeliveredNone},
-		{"not yet due", swap, true, false, nil, due.Add(-time.Second), swapUndeliveredNone},
-		{"due raises", swap, true, false, nil, due, swapUndeliveredRaise},
-		{"raised once, dismissed: never again", raised, true, false, nil, due.Add(time.Hour), swapUndeliveredNone},
-		{"raised and still up", raised, true, false, ours, due.Add(time.Hour), swapUndeliveredNone},
-		{"waiting at a usage limit never raises", swap, true, true, nil, due.Add(time.Hour), swapUndeliveredNone},
-		{"a limit after the raise clears it", raised, true, true, ours, due.Add(time.Hour), swapUndeliveredClear},
-		{"delivered or retired swap clears it", session.UndeliveredAccountSwap{}, false, false, ours, due, swapUndeliveredClear},
-		{"a new swap clears the last one's notice", swap, true, false, ours, due.Add(-time.Minute), swapUndeliveredClear},
-		{"another request on the row is left alone", swap, true, false, agents, due, swapUndeliveredNone},
-		{"another request is never cleared", session.UndeliveredAccountSwap{}, false, false, agents, due, swapUndeliveredNone},
+		{"no swap, nothing of ours", session.UndeliveredAccountSwap{}, false, false, false, nil, due, swapUndeliveredNone},
+		{"not yet due", swap, true, false, false, nil, due.Add(-time.Second), swapUndeliveredNone},
+		{"due raises", swap, true, false, false, nil, due, swapUndeliveredRaise},
+		{"raised once, dismissed: never again", raised, true, false, false, nil, due.Add(time.Hour), swapUndeliveredNone},
+		{"raised and still up", raised, true, false, false, ours, due.Add(time.Hour), swapUndeliveredNone},
+		{"waiting at a usage limit never raises", swap, true, true, false, nil, due.Add(time.Hour), swapUndeliveredNone},
+		{"a limit after the raise clears it", raised, true, true, false, ours, due.Add(time.Hour), swapUndeliveredClear},
+		{"delivered or retired swap clears it", session.UndeliveredAccountSwap{}, false, false, false, ours, due, swapUndeliveredClear},
+		{"a new swap clears the last one's notice", swap, true, false, false, ours, due.Add(-time.Minute), swapUndeliveredClear},
+		{"another request on the row is left alone", swap, true, false, false, agents, due, swapUndeliveredNone},
+		{"a row that can't take attention: nothing", swap, true, false, true, nil, due, swapUndeliveredNone},
+		{"nor is a notice cleared there", raised, false, false, true, ours, due, swapUndeliveredNone},
+		{"another request is never cleared", session.UndeliveredAccountSwap{}, false, false, false, agents, due, swapUndeliveredNone},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, swapUndeliveredDecide(tc.swap, tc.pending, tc.limited, tc.attention, tc.now))
+			require.Equal(t, tc.want, swapUndeliveredDecide(tc.swap, tc.pending, tc.limited, !tc.dead, tc.attention, tc.now))
 		})
 	}
 }
@@ -98,7 +101,7 @@ func TestNoteSwapUndelivered_RaisesOnceAndClearsWhenSwapEnds(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, swap.NoticeRaised)
 	require.Equal(t, swapUndeliveredNone,
-		swapUndeliveredDecide(swap, true, false, nil, nowFunc()),
+		swapUndeliveredDecide(swap, true, false, true, nil, nowFunc()),
 		"the durable mark, not daemon memory, keeps it to one notice")
 
 	// Raise it again by hand (as if never dismissed), then end the swap.
@@ -140,4 +143,21 @@ func TestRefreshStatus_RaisesSwapUndelivered(t *testing.T) {
 	a := inst.Attention()
 	require.NotNil(t, a)
 	require.Equal(t, session.AttentionOriginSwapUndelivered, a.Origin)
+}
+
+// TestSwapUndeliveredReason offers marking the message delivered only for an
+// ambiguous verdict, the one af accepts that attestation for.
+func TestSwapUndeliveredReason(t *testing.T) {
+	swap := session.UndeliveredAccountSwap{From: "work", To: "personal"}
+	for _, status := range []session.PromptDeliveryStatus{"", session.PromptNotDelivered} {
+		swap.DeliveryStatus = status
+		reason := swapUndeliveredReason("lane", "claude", swap)
+		require.Contains(t, reason, "af sessions handoff --account personal")
+		require.NotContains(t, reason, "--delivered", "verdict %q: af would refuse the attestation", status)
+	}
+	swap.DeliveryStatus = session.PromptCouldNotConfirm
+	reason := swapUndeliveredReason("lane", "claude", swap)
+	require.Contains(t, reason, "--delivered")
+	require.Contains(t, reason, "af sessions handoff --account personal")
+	require.LessOrEqual(t, len([]rune(reason)), session.MaxAttentionReasonLen)
 }

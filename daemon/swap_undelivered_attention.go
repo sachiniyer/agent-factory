@@ -24,11 +24,12 @@ import (
 // the same swap. The request carries AttentionOriginSwapUndelivered, and only a
 // request with that marker is ever cleared here.
 
-// swapUndeliveredNoticeAfter is how long after the new agent started a
-// committed swap may go without delivering its message before the notice goes
-// up. It sits past a healthy handoff's whole path — the 60s readiness wait
-// plus the trust loop that follows it — so a swap still doing its work is
-// not flagged.
+// swapUndeliveredNoticeAfter is the least time after the new agent started
+// that a committed swap may go without delivering its message before the
+// notice goes up. It is a floor, not a deadline: af's own delivery attempt
+// holds the session's op lock, which the notice only ever TryLocks, so the
+// notice goes up at least this long after the start and only once that
+// attempt has ended. A slow but healthy handoff is never flagged mid-attempt.
 const swapUndeliveredNoticeAfter = 90 * time.Second
 
 type swapUndeliveredAction int
@@ -41,9 +42,14 @@ const (
 
 // swapUndeliveredDecide is the whole decision as a pure function. swap and
 // pending are the row's committed, undelivered swap (pending false for none),
-// limited whether the row waits at a usage limit, attention the request on
-// the row.
-func swapUndeliveredDecide(swap session.UndeliveredAccountSwap, pending, limited bool, attention *session.Attention, now time.Time) swapUndeliveredAction {
+// limited whether the row waits at a usage limit, live whether the row can
+// take attention at all (Ready or Running), attention the request on the row.
+func swapUndeliveredDecide(swap session.UndeliveredAccountSwap, pending, limited, live bool, attention *session.Attention, now time.Time) swapUndeliveredAction {
+	if !live {
+		// Lost, Dead, Archived or at a wall: attention is refused there, and a
+		// stopped row drops any request it had. Nothing to do.
+		return swapUndeliveredNone
+	}
 	owned := attention != nil && attention.Origin == session.AttentionOriginSwapUndelivered
 	// The swap ended (delivered, retired, replaced by another) or it waits at a
 	// usage limit, which the row already shows: a notice of ours comes down.
@@ -64,12 +70,24 @@ func swapUndeliveredDecide(swap session.UndeliveredAccountSwap, pending, limited
 }
 
 // swapUndeliveredReason is the notice's text: what is wrong and what to do,
-// naming both accounts.
+// naming both accounts. Marking the message delivered is offered only for an
+// ambiguous verdict, the only one af accepts that attestation for: with no
+// attempt recorded, or the message seen absent, the resend is the way out.
 func swapUndeliveredReason(title, agent string, swap session.UndeliveredAccountSwap) string {
 	retry := shellsuggest.PositionalCommand("af", []string{"sessions", "handoff", "--account", swap.To}, title)
-	delivered := shellsuggest.PositionalCommand("af", []string{"sessions", "retry-limit", "--delivered"}, title)
-	return fmt.Sprintf("The switch from %s to %s has not finished: the new agent started but af could not give it the message to continue. Look at the session's screen. If the agent has already picked up, run `%s`; if not, run `%s` to finish the switch.",
-		accountSwapIdentity(agent, swap.From), accountSwapIdentity(agent, swap.To), delivered, retry)
+	head := fmt.Sprintf("The switch from %s to %s has not finished: the new agent started but af could not give it the message to continue.",
+		accountSwapIdentity(agent, swap.From), accountSwapIdentity(agent, swap.To))
+	if swap.DeliveryAmbiguous() {
+		delivered := shellsuggest.PositionalCommand("af", []string{"sessions", "retry-limit", "--delivered"}, title)
+		return fmt.Sprintf("%s Look at the session's screen. If the agent has already picked up, run `%s`; if not, run `%s` to finish the switch.", head, delivered, retry)
+	}
+	return fmt.Sprintf("%s Look at the session's screen, then run `%s` to finish the switch.", head, retry)
+}
+
+// swapUndeliveredLive reports whether the row can take attention.
+func swapUndeliveredLive(instance *session.Instance) bool {
+	live := instance.GetLiveness()
+	return live == session.LiveReady || live == session.LiveRunning
 }
 
 // noteSwapUndelivered runs on every poll of a row. It is cheap when the row
@@ -84,7 +102,7 @@ func (m *Manager) noteSwapUndelivered(repoID string, instance *session.Instance)
 	}
 	now := nowFunc()
 	swap, undelivered := instance.PendingUndeliveredAccountSwap(now)
-	action := swapUndeliveredDecide(swap, undelivered, instance.LimitReached(), attention, now)
+	action := swapUndeliveredDecide(swap, undelivered, instance.LimitReached(), swapUndeliveredLive(instance), attention, now)
 	if action == swapUndeliveredNone {
 		return
 	}
@@ -105,7 +123,7 @@ func (m *Manager) noteSwapUndelivered(repoID string, instance *session.Instance)
 	now = nowFunc()
 	attention = instance.Attention()
 	swap, undelivered = instance.PendingUndeliveredAccountSwap(now)
-	switch swapUndeliveredDecide(swap, undelivered, instance.LimitReached(), attention, now) {
+	switch swapUndeliveredDecide(swap, undelivered, instance.LimitReached(), swapUndeliveredLive(instance), attention, now) {
 	case swapUndeliveredRaise:
 		m.raiseSwapUndeliveredLocked(repoID, instance, swap)
 	case swapUndeliveredClear:

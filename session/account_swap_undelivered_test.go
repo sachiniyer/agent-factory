@@ -68,3 +68,24 @@ func TestAccountSwapUndeliveredNoticeRaisedIsDurable(t *testing.T) {
 	require.True(t, ok)
 	require.False(t, swap.NoticeRaised)
 }
+
+// TestSwapUndeliveredAttentionSurvivesWork: the undelivered-handoff notice
+// (#8999) is not settled by the agent working — a Running edge after a long
+// idle spell, then Ready again — because work is no proof the message landed.
+// Only the swap ending, a limit, or the user dismissing it takes it down.
+func TestSwapUndeliveredAttentionSurvivesWork(t *testing.T) {
+	advance := fakeAttentionClock(t)
+	i := &Instance{Title: "w", liveness: LiveReady}
+	_, err := i.SetOwnedAttention("switch not finished", AttentionOriginSwapUndelivered, time.Unix(1_000, 0))
+	require.NoError(t, err)
+
+	advance(attentionAnswerIdle)
+	_, ok := i.AttentionAnsweredByWork(i.stateEpoch)
+	require.False(t, ok, "work evidence does not settle an undelivered switch")
+	moveLiveness(i, LiveRunning)
+	require.True(t, i.HasAttention(), "nor does the Running edge")
+	moveLiveness(i, LiveReady)
+	a := i.Attention()
+	require.NotNil(t, a, "the notice is still there once the agent is back at Ready")
+	require.Equal(t, AttentionOriginSwapUndelivered, a.Origin)
+}
