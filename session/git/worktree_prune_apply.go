@@ -120,7 +120,10 @@ func VerifyArchiveOccupant(worktreePath, recordedNonce string, archivedAt time.T
 //     "is this submodule's content safe to delete" predicate kept meeting new
 //     shapes (#5189, three P1s). Supporting submodule worktrees is a separate,
 //     separately reviewed change.
-func WorktreeUnrecoverableContent(worktreePath string) ([]string, error) {
+//
+// listings, when non-nil, is a read-only scan's memo (see WorktreeListings);
+// pass nil wherever the answer gates a deletion.
+func WorktreeUnrecoverableContent(listings *WorktreeListings, worktreePath string) ([]string, error) {
 	var reasons []string
 	dirty, dirtySample, err := WorktreeDirtyEntries(worktreePath)
 	if err != nil {
@@ -204,7 +207,7 @@ func WorktreeUnrecoverableContent(worktreePath string) ([]string, error) {
 	// branch's repository depends on — its objects directory and the transitive
 	// objects/info/alternates chain — must lie outside both deleted roots, whatever
 	// it is named. (The shape scan above cannot see a store referenced by path.)
-	deps, err := objectStoresInsideDeletedRoots(worktreePath)
+	deps, err := objectStoresInsideDeletedRoots(listings, worktreePath)
 	if err != nil {
 		return nil, err
 	}

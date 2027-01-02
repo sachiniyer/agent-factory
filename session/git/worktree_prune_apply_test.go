@@ -45,7 +45,7 @@ func TestUnrecoverableContentSeesHidingFlags(t *testing.T) {
 			require.Zero(t, n, "premise: git status cannot see it")
 
 			before := gitIn(t, wt, "ls-files", "-v")
-			reasons, err := WorktreeUnrecoverableContent(wt)
+			reasons, err := WorktreeUnrecoverableContent(nil, wt)
 			require.NoError(t, err)
 			require.NotEmpty(t, reasons)
 			assert.Contains(t, strings.Join(reasons, " "), "a.txt", "the refusal names the path")
@@ -54,7 +54,7 @@ func TestUnrecoverableContentSeesHidingFlags(t *testing.T) {
 	}
 	t.Run("clean tree", func(t *testing.T) {
 		_, wt := pruneWorktree(t)
-		reasons, err := WorktreeUnrecoverableContent(wt)
+		reasons, err := WorktreeUnrecoverableContent(nil, wt)
 		require.NoError(t, err)
 		assert.Empty(t, reasons)
 	})
@@ -408,7 +408,7 @@ func TestLocalBranchExistsInABareOrigin(t *testing.T) {
 func TestWorktreeWithAnySubmoduleIsRefused(t *testing.T) {
 	refused := func(t *testing.T, wt string, want ...string) {
 		t.Helper()
-		reasons, err := WorktreeUnrecoverableContent(wt)
+		reasons, err := WorktreeUnrecoverableContent(nil, wt)
 		require.NoError(t, err)
 		require.NotEmpty(t, reasons)
 		joined := strings.Join(reasons, " ")
@@ -461,7 +461,7 @@ func TestWorktreeWithAnySubmoduleIsRefused(t *testing.T) {
 
 	t.Run("a worktree without submodules is not refused for them", func(t *testing.T) {
 		_, wt := pruneWorktree(t)
-		reasons, err := WorktreeUnrecoverableContent(wt)
+		reasons, err := WorktreeUnrecoverableContent(nil, wt)
 		require.NoError(t, err)
 		assert.Empty(t, reasons)
 	})
@@ -541,7 +541,7 @@ func TestGitObjectStorageUnderTheDeletedRoots(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, found)
 		assert.Contains(t, strings.Join(found, " "), filepath.Join("modules", "mod"))
-		reasons, err := WorktreeUnrecoverableContent(wt)
+		reasons, err := WorktreeUnrecoverableContent(nil, wt)
 		require.NoError(t, err)
 		assert.Contains(t, strings.Join(reasons, " "), "git object storage")
 	})
@@ -590,7 +590,7 @@ func TestUnrecoverableContentSkipsTheStorageWalkOnceRefused(t *testing.T) {
 		objectStorageScanHook = func() { walkRan = true }
 		t.Cleanup(func() { objectStorageScanHook = prev })
 
-		reasons, err := WorktreeUnrecoverableContent(wt)
+		reasons, err := WorktreeUnrecoverableContent(nil, wt)
 		require.NoError(t, err)
 		require.NotEmpty(t, reasons, "the row still refuses — the verdict is unchanged")
 		assert.False(t, walkRan, "a decided refusal must not pay the object-storage walk")
@@ -613,7 +613,7 @@ func TestUnrecoverableContentSkipsTheStorageWalkOnceRefused(t *testing.T) {
 func TestLockedRegistrationIsRefusedByTheVerdict(t *testing.T) {
 	repo, wt := pruneWorktree(t)
 	gitIn(t, repo, "worktree", "lock", wt)
-	reasons, err := WorktreeUnrecoverableContent(wt)
+	reasons, err := WorktreeUnrecoverableContent(nil, wt)
 	require.NoError(t, err)
 	assert.Contains(t, strings.Join(reasons, " "), "locked")
 }
@@ -636,7 +636,7 @@ func TestObjectStorageScanIsBounded(t *testing.T) {
 		// propagates the scan's error.
 		gitIn(t, wt, "add", "-A")
 		gitIn(t, wt, "commit", "-qm", "track the fixture files")
-		_, err = WorktreeUnrecoverableContent(wt)
+		_, err = WorktreeUnrecoverableContent(nil, wt)
 		require.Error(t, err, "an unbounded tree is unknown and refuses")
 	})
 	t.Run("time", func(t *testing.T) {
@@ -712,7 +712,7 @@ func TestObjectStoresInsideDeletedRootsAreRefusedWhateverTheyAreNamed(t *testing
 
 	t.Run("a clean worktree depends only on stores outside", func(t *testing.T) {
 		_, wt := pruneWorktree(t)
-		deps, err := objectStoresInsideDeletedRoots(wt)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt)
 		require.NoError(t, err)
 		assert.Empty(t, deps)
 	})
@@ -725,10 +725,10 @@ func TestObjectStoresInsideDeletedRootsAreRefusedWhateverTheyAreNamed(t *testing
 		moveOriginObjects(t, repo, store, store)
 		gitIn(t, wt, "status", "--porcelain") // premise: git still works through the alternate
 
-		deps, err := objectStoresInsideDeletedRoots(wt)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt)
 		require.NoError(t, err)
 		require.NotEmpty(t, deps)
-		reasons, err := WorktreeUnrecoverableContent(wt)
+		reasons, err := WorktreeUnrecoverableContent(nil, wt)
 		require.NoError(t, err)
 		assert.Contains(t, strings.Join(reasons, " "), "object store")
 		assert.Contains(t, strings.Join(reasons, " "), "pack-store")
@@ -751,7 +751,7 @@ func TestObjectStoresInsideDeletedRootsAreRefusedWhateverTheyAreNamed(t *testing
 		moveOriginObjects(t, repo, store, rel)
 		gitIn(t, wt, "rev-parse", "--verify", "HEAD") // premise: git resolves the relative entry
 		require.Contains(t, gitIn(t, wt, "count-objects", "-v"), "alternate:", "premise: git lists it")
-		deps, err := objectStoresInsideDeletedRoots(wt)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt)
 		require.NoError(t, err)
 		assert.NotEmpty(t, deps)
 	})
@@ -764,7 +764,7 @@ func TestObjectStoresInsideDeletedRootsAreRefusedWhateverTheyAreNamed(t *testing
 		moveOriginObjects(t, repo, store, "../worktrees/"+filepath.Base(leaf)+"/store")
 		gitIn(t, wt, "rev-parse", "--verify", "HEAD") // premise: git resolves it
 		require.Contains(t, gitIn(t, wt, "count-objects", "-v"), "alternate:")
-		deps, err := objectStoresInsideDeletedRoots(wt)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt)
 		require.NoError(t, err)
 		assert.NotEmpty(t, deps)
 	})
@@ -778,7 +778,7 @@ func TestObjectStoresInsideDeletedRootsAreRefusedWhateverTheyAreNamed(t *testing
 		moveOriginObjects(t, repo, inner, outer)
 		require.NoError(t, os.MkdirAll(filepath.Join(outer, "info"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(outer, "info", "alternates"), []byte(inner+"\n"), 0o644))
-		deps, err := objectStoresInsideDeletedRoots(wt)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt)
 		require.NoError(t, err)
 		assert.NotEmpty(t, deps)
 	})
@@ -787,7 +787,7 @@ func TestObjectStoresInsideDeletedRootsAreRefusedWhateverTheyAreNamed(t *testing
 		repo, wt := pruneWorktree(t)
 		outside := filepath.Join(tempRoot(t), "shared-objects")
 		moveOriginObjects(t, repo, outside, outside)
-		deps, err := objectStoresInsideDeletedRoots(wt)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt)
 		require.NoError(t, err)
 		assert.Empty(t, deps)
 	})
@@ -801,7 +801,7 @@ func TestObjectStoresInsideDeletedRootsAreRefusedWhateverTheyAreNamed(t *testing
 		alt := filepath.Join(repo, ".git", "objects", "info", "alternates")
 		require.NoError(t, os.Chmod(alt, 0o000))
 		t.Cleanup(func() { _ = os.Chmod(alt, 0o644) })
-		_, err := objectStoresInsideDeletedRoots(wt)
+		_, err := objectStoresInsideDeletedRoots(nil, wt)
 		require.Error(t, err, "unknown refuses")
 	})
 }
@@ -863,10 +863,10 @@ func TestQuotedAlternateInsideTheLeafIsRefused(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(objects, "info", "alternates"), []byte(quoted+"\n"), 0o644))
 	gitIn(t, wt, "status", "--porcelain") // premise: git resolves the quoted entry and works
 
-	deps, err := objectStoresInsideDeletedRoots(wt)
+	deps, err := objectStoresInsideDeletedRoots(nil, wt)
 	require.NoError(t, err)
 	require.NotEmpty(t, deps, "the quoted entry resolves inside the leaf")
-	reasons, err := WorktreeUnrecoverableContent(wt)
+	reasons, err := WorktreeUnrecoverableContent(nil, wt)
 	require.NoError(t, err)
 	assert.Contains(t, strings.Join(reasons, " "), "object store")
 }
@@ -920,11 +920,11 @@ func TestObjectStorePathThroughASymlinkInsideTheLeafIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, realOutside, real)
 
-	deps, err := objectStoresInsideDeletedRoots(wt)
+	deps, err := objectStoresInsideDeletedRoots(nil, wt)
 	require.NoError(t, err)
 	require.NotEmpty(t, deps, "the path goes through the leaf")
 	assert.Contains(t, strings.Join(deps, " "), "objects-link")
-	reasons, err := WorktreeUnrecoverableContent(wt)
+	reasons, err := WorktreeUnrecoverableContent(nil, wt)
 	require.NoError(t, err)
 	assert.Contains(t, strings.Join(reasons, " "), "object store")
 
@@ -937,7 +937,7 @@ func TestObjectStorePathThroughASymlinkInsideTheLeafIsRefused(t *testing.T) {
 		require.NoError(t, os.Symlink(out2, link2))
 		require.NoError(t, os.MkdirAll(filepath.Join(obj2, "info"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(obj2, "info", "alternates"), []byte(link2+"\n"), 0o644))
-		deps, err := objectStoresInsideDeletedRoots(wt2)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt2)
 		require.NoError(t, err)
 		assert.NotEmpty(t, deps)
 	})
@@ -951,7 +951,7 @@ func TestObjectStorePathThroughASymlinkInsideTheLeafIsRefused(t *testing.T) {
 		require.NoError(t, os.Symlink(out3, elsewhere))
 		require.NoError(t, os.MkdirAll(filepath.Join(obj3, "info"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(obj3, "info", "alternates"), []byte(elsewhere+"\n"), 0o644))
-		deps, err := objectStoresInsideDeletedRoots(wt3)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt3)
 		require.NoError(t, err)
 		assert.Empty(t, deps, "a symlink outside both roots is fine")
 	})
@@ -997,13 +997,13 @@ func TestAlternatesFileReachedThroughASymlinkInsideTheLeafIsRefused(t *testing.T
 	require.NoError(t, os.Symlink(infoReal, filepath.Join(objects, "info")))
 	gitIn(t, wt, "status", "--porcelain") // premise: git follows it and works
 
-	deps, err := objectStoresInsideDeletedRoots(wt)
+	deps, err := objectStoresInsideDeletedRoots(nil, wt)
 	require.NoError(t, err)
 	require.NotEmpty(t, deps, "the alternates file's lookup path goes through the leaf")
 	joined := strings.Join(deps, " ")
 	assert.Contains(t, joined, "alternates")
 	assert.Contains(t, joined, "info")
-	reasons, err := WorktreeUnrecoverableContent(wt)
+	reasons, err := WorktreeUnrecoverableContent(nil, wt)
 	require.NoError(t, err)
 	assert.Contains(t, strings.Join(reasons, " "), "object store")
 }
@@ -1028,9 +1028,9 @@ func TestObjectStoreDiscoveryAgainstRealGit(t *testing.T) {
 	}
 	discover := func(t *testing.T, wt string) []string {
 		t.Helper()
-		deps, err := objectStoresInsideDeletedRoots(wt)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt)
 		require.NoError(t, err, "discovery must accept what real git produces")
-		reasons, err := WorktreeUnrecoverableContent(wt)
+		reasons, err := WorktreeUnrecoverableContent(nil, wt)
 		require.NoError(t, err)
 		assert.NotContains(t, strings.Join(reasons, " "), "object store")
 		return deps
@@ -1066,7 +1066,7 @@ func TestObjectStoreDiscoveryAgainstRealGit(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(objects, "info"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(objects, "info", "alternates"), []byte(store+"\n"), 0o644))
 		gitIn(t, wt, "status", "--porcelain")
-		deps, err := objectStoresInsideDeletedRoots(wt)
+		deps, err := objectStoresInsideDeletedRoots(nil, wt)
 		require.NoError(t, err)
 		assert.NotEmpty(t, deps)
 	})

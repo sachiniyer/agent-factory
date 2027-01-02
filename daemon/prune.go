@@ -321,9 +321,10 @@ func (m *Manager) pruneCandidates(ctx context.Context, req PruneSessionsRequest,
 	// See PruneSessions: the slice must be non-nil so a zero-candidate run
 	// marshals [] rather than null.
 	candidates := []PruneCandidate{}
-	// One `git worktree list` per repository for the whole scan (#8988), not
-	// one per row: every row here is a preview, and apply re-judges each one
-	// under its own lock with a fresh listing before it deletes anything.
+	// One `git worktree list` per repository (#8988) and one `git count-objects
+	// -v` per object store (#8994) for the whole scan, not one per row: every
+	// row here is a preview, and apply re-judges each one under its own lock
+	// with fresh listings before it deletes anything.
 	var listings sessiongit.WorktreeListings
 	verdicts := make([]pruneRowVerdict, len(rows))
 	judge := func(i int) {
@@ -477,8 +478,9 @@ func (m *Manager) pruneGhostRows(req PruneSessionsRequest) ([]PruneSkippedEntry,
 // review). Restore the repository first, or remove the directory by hand
 // once its contents are preserved elsewhere.
 //
-// listings is the dry-run scan's worktree-listing memo (#8988); apply's
-// under-lock re-judgment passes nil so it lists afresh.
+// listings is the dry-run scan's memo of worktree listings (#8988) and object
+// store listings (#8994); apply's under-lock re-judgment passes nil so it
+// lists afresh.
 func pruneFilesystemRefusal(data session.InstanceData, listings *sessiongit.WorktreeListings) (head, reason string, identity bool) {
 	// The identity return answers "is this refusal the worktree-identity
 	// class" — the sentinel the verify probes carry BEFORE its flattening into
@@ -573,7 +575,7 @@ func pruneFilesystemRefusal(data session.InstanceData, listings *sessiongit.Work
 	// round 5). The branch survives reclaim, but it has no such content, so
 	// deleting here would silently destroy work the listing claims is
 	// recoverable. Restore it or clean it first.
-	reasons, err := sessiongit.WorktreeUnrecoverableContent(wtPath)
+	reasons, err := sessiongit.WorktreeUnrecoverableContent(listings, wtPath)
 	if err != nil {
 		return "", fmt.Sprintf("could not verify %s is clean before deletion: %v", wtPath, err), false
 	}

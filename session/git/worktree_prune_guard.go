@@ -160,49 +160,82 @@ func WorktreeCommitsBeyondRepo(repoRoot, worktreePath string) (int, error) {
 	return n, nil
 }
 
-// WorktreeListings memoizes one `git worktree list --porcelain -z` per
-// repository for a read-only scan (#8988). The listing walks every registered
-// worktree, so reading it once per judged row made a prune dry run cost rows ×
-// worktrees: about 40 ms a row in a repository with 1,000 worktrees, a third of
-// the verdict. A memoized listing is a snapshot taken when the scan first
-// needs the repository, so it is only fit for answers that are re-judged before
-// anything irreversible happens — the dry run, and apply's plan, which
-// re-judges every row under its own lock with a nil memo. A failed listing is
-// remembered too: every row of that repository refuses with the same error
-// instead of retrying a listing that already hit its deadline.
+// WorktreeListings memoizes, for a read-only scan, the two git listings whose
+// cost grows with the repository rather than with the row being judged: one
+// `git worktree list --porcelain -z` per repository (#8988) and one
+// `git count-objects -v` per object store (#8994). The worktree listing walks
+// every registered worktree, so reading it once per judged row made a prune dry
+// run cost rows × worktrees; count-objects checks every loose object against
+// every pack — 16 s in a repository with 7,412 packs — and ran once per row
+// although every worktree of a repository shares its object store.
+//
+// A memoized listing is a snapshot taken when the scan first needs it, so it is
+// only fit for answers that are re-judged before anything irreversible happens —
+// the dry run, and apply's plan, which re-judges every row under its own lock
+// with a nil memo. A failed listing is remembered too: every row that needs it
+// refuses with the same error instead of retrying a listing that already hit its
+// deadline.
 //
 // The zero value is ready to use and safe for concurrent use: the dry run
-// judges rows on several workers, and the first to need a repository lists it
-// while the others wait for that one answer. A nil *WorktreeListings reads a
-// fresh listing on every call.
+// judges rows on several workers, and the first to need a listing reads it while
+// the others that need the same one wait for that one answer; different
+// listings read in parallel. A nil *WorktreeListings reads a fresh listing on
+// every call.
 type WorktreeListings struct {
-	mu     sync.Mutex
-	byRepo map[string]worktreeListing
+	mu      sync.Mutex
+	byRepo  map[string]*memoListing
+	byStore map[string]*memoListing
 }
 
-type worktreeListing struct {
-	out []byte
-	err error
+type memoListing struct {
+	once sync.Once
+	out  []byte
+	err  error
+}
+
+// memo returns the listing remembered under key in *table, reading it with read
+// the first time. The map lock is held only to find the entry; the read runs
+// under the entry's own Once, so one slow store does not hold up another.
+func (l *WorktreeListings) memo(table *map[string]*memoListing, key string, read func() ([]byte, error)) ([]byte, error) {
+	l.mu.Lock()
+	if *table == nil {
+		*table = map[string]*memoListing{}
+	}
+	entry, ok := (*table)[key]
+	if !ok {
+		entry = &memoListing{}
+		(*table)[key] = entry
+	}
+	l.mu.Unlock()
+	entry.once.Do(func() { entry.out, entry.err = read() })
+	return entry.out, entry.err
 }
 
 func (l *WorktreeListings) list(repoPath string) ([]byte, error) {
 	if l == nil {
 		return readWorktreeListing(repoPath)
 	}
-	// Held across the read, so concurrent callers never list one repository
-	// twice; a scan touches few repositories, so serializing their first
-	// listings costs nothing that matters.
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if got, ok := l.byRepo[repoPath]; ok {
-		return got.out, got.err
+	return l.memo(&l.byRepo, repoPath, func() ([]byte, error) { return readWorktreeListing(repoPath) })
+}
+
+// storeListing returns `git count-objects -v` for the object store at objects,
+// run in worktreePath. The memo is keyed by the store, not by the worktree: the
+// alternate lines it is read for are a function of the store alone, because
+// relative entries of objects/info/alternates resolve against the store that
+// lists them, GIT_ALTERNATE_OBJECT_DIRECTORIES and GIT_OBJECT_DIRECTORY are
+// stripped from every bounded git (repositoryPathEnvironment), and no config key
+// — per-worktree or not — adds an alternate. Only the listing is shared: the
+// caller still walks every store path against its own session's roots.
+func (l *WorktreeListings) storeListing(objects, worktreePath string) ([]byte, error) {
+	if l == nil {
+		return readObjectStoreListing(worktreePath)
 	}
-	out, err := readWorktreeListing(repoPath)
-	if l.byRepo == nil {
-		l.byRepo = map[string]worktreeListing{}
-	}
-	l.byRepo[repoPath] = worktreeListing{out: out, err: err}
-	return out, err
+	return l.memo(&l.byStore, objects, func() ([]byte, error) { return readObjectStoreListing(worktreePath) })
+}
+
+// readObjectStoreListing is a var so a test can count the listings a scan reads.
+var readObjectStoreListing = func(worktreePath string) ([]byte, error) {
+	return runBoundedWorktreeGit(worktreePath, true, "--no-optional-locks", "-c", "core.quotePath=false", "count-objects", "-v")
 }
 
 // readWorktreeListing is a var so a test can count the listings a scan reads.
