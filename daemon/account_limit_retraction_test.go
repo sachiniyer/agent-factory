@@ -431,6 +431,11 @@ func TestRetractAccountLimitObservationsRefusesAFutureProof(t *testing.T) {
 func TestAccountLimitLedgerEventTimeBeatsWriteOrder(t *testing.T) {
 	observed := time.Date(2025, 11, 10, 9, 0, 0, 0, time.UTC)
 	proven := observed.Add(30 * time.Minute)
+	// The walls carry no reset: read them within a day of their sighting,
+	// before they age out (#8880).
+	prevNow := nowFunc
+	t.Cleanup(func() { nowFunc = prevNow })
+	nowFunc = func() time.Time { return observed.Add(2 * time.Hour) }
 
 	t.Run("retraction written first, wall retained second, wall is newer", func(t *testing.T) {
 		t.Setenv("AGENT_FACTORY_HOME", t.TempDir())

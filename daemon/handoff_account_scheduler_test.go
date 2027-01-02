@@ -384,22 +384,40 @@ func TestResumeLimitedSessions_CommittedSwapStillLimitedParksFreshAndWaits(t *te
 	require.Equal(t, 2, m.limitResumeStates[stateKey].attempts, "one attempt per interval, no fast loop")
 }
 
-// With limit_retry_interval empty, a limit without a reset time is documented
-// to stay surface-only for the scheduler: it keeps holding the launch however
-// old it is. An operator's retry is not held by it (#8878).
+// With limit_retry_interval empty, a limit without a reset time holds the
+// scheduler's launch of a committed swap until its record is a day old
+// (untimedAccountLimitTTL, #8880), then the launch runs. An operator's retry
+// is never held by it (#8878).
 func TestResumeLimitedSessions_CommittedSwapUntimedWallWithoutIntervalWaitsForOperator(t *testing.T) {
-	m, repo, inst, b, advance, _ := parkCommittedSwapOnUntimedIncomingWall(t, "")
+	m, repo, inst, b, advance, sightedAt := parkCommittedSwapOnUntimedIncomingWall(t, "")
 	b.limited = false
 	_, respawns, prompts := b.snapshot()
 
 	m.ResumeLimitedSessions()
-	advance(48 * time.Hour)
+	advance(sightedAt.Add(untimedAccountLimitTTL - time.Minute).Sub(nowFunc()))
 	m.ResumeLimitedSessions()
 	requireCommittedSwapRefused(t, b, respawns, len(prompts),
-		"with no retry interval the scheduler must keep holding the launch")
+		"with no retry interval the scheduler holds the launch for a day")
 
 	_, err := m.resumeFromLimitOutcome(ResumeFromLimitRequest{Title: inst.Title, RepoID: repo})
 	require.NoError(t, err, "an operator's retry is not held by a wall without a reset time")
+	requireCommittedSwapLaunched(t, inst, b, respawns, len(prompts))
+}
+
+// The same committed swap, left to the scheduler: a day after the record, the
+// wall without a reset time stops holding it and the launch runs (#8880).
+func TestResumeLimitedSessions_CommittedSwapUntimedWallWithoutIntervalLaunchesAfterADay(t *testing.T) {
+	m, _, inst, b, advance, sightedAt := parkCommittedSwapOnUntimedIncomingWall(t, "")
+	b.limited = false
+	_, respawns, prompts := b.snapshot()
+
+	advance(sightedAt.Add(untimedAccountLimitTTL - time.Minute).Sub(nowFunc()))
+	m.ResumeLimitedSessions()
+	requireCommittedSwapRefused(t, b, respawns, len(prompts), "just under a day: still held")
+
+	// Past the day, and past the refused attempt's retry backoff.
+	advance(limitResumeBackoffMax + time.Second)
+	m.ResumeLimitedSessions()
 	requireCommittedSwapLaunched(t, inst, b, respawns, len(prompts))
 }
 

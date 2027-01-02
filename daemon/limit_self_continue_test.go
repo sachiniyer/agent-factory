@@ -170,36 +170,41 @@ func TestParkedRowReReadAfterResetKeepsTodaysReset(t *testing.T) {
 		{"off-box row parked untimed on the zoneless footer", true, func(time.Time) string { return "" }, false},
 		{"local row parked on the footer's own phrase", false, func(reset time.Time) string { return "resets " + clockPhrase(reset) }, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m, inst := selfContinueSession(t, tc.offBox)
-			// Parked now (the session's own clock stamps the sighting), on a
-			// wall that resets at the next top of the hour.
-			reset := passedReset().Add(time.Hour)
-			parkedReset := time.Time{}
-			if tc.timed {
-				parkedReset = reset
-			}
-			inst.SetLimitReachedAtEvidence(parkedReset, tc.evidence(reset), session.LimitBanner{Count: 1}, false)
-
-			// The daemon reads the still-waiting screen five minutes after it.
-			prev := nowFunc
-			nowFunc = func() time.Time { return reset.Add(5 * time.Minute) }
-			t.Cleanup(func() { nowFunc = prev })
-			_, epoch := inst.InFlightOpAndEpoch()
-			m.resolveIdleLiveness(inst, selfContinueScreen(reset, false), epoch)
-
-			got, ok := inst.LimitResetAt()
-			if !inst.LimitReached() || !ok || !got.Equal(reset) {
-				t.Fatalf("want parked on today's %v, got parked=%v reset=%v (ok=%v)", reset, inst.LimitReached(), got, ok)
-			}
-			if ev := inst.LimitResetEvidence(); ev != "resets "+clockPhrase(reset)+" (UTC)" {
-				t.Fatalf("evidence = %q, want the zoned phrase", ev)
-			}
-			for _, observation := range inst.AccountLimitObservations() {
-				if observation.ResetAt.After(reset) {
-					t.Fatalf("a limit past the real reset was recorded against the account: %+v", observation)
+		for _, account := range []string{"", "work"} {
+			t.Run(fmt.Sprintf("%s/account=%q", tc.name, account), func(t *testing.T) {
+				m, inst := selfContinueSession(t, tc.offBox)
+				// A session with no named account files no account observation:
+				// the row's own park instant is what the re-read resolves at.
+				inst.Account = account
+				// Parked now (the session's own clock stamps the sighting), on a
+				// wall that resets at the next top of the hour.
+				reset := passedReset().Add(time.Hour)
+				parkedReset := time.Time{}
+				if tc.timed {
+					parkedReset = reset
 				}
-			}
-		})
+				inst.SetLimitReachedAtEvidence(parkedReset, tc.evidence(reset), session.LimitBanner{Count: 1}, false)
+
+				// The daemon reads the still-waiting screen five minutes after it.
+				prev := nowFunc
+				nowFunc = func() time.Time { return reset.Add(5 * time.Minute) }
+				t.Cleanup(func() { nowFunc = prev })
+				_, epoch := inst.InFlightOpAndEpoch()
+				m.resolveIdleLiveness(inst, selfContinueScreen(reset, false), epoch)
+
+				got, ok := inst.LimitResetAt()
+				if !inst.LimitReached() || !ok || !got.Equal(reset) {
+					t.Fatalf("want parked on today's %v, got parked=%v reset=%v (ok=%v)", reset, inst.LimitReached(), got, ok)
+				}
+				if ev := inst.LimitResetEvidence(); ev != "resets "+clockPhrase(reset)+" (UTC)" {
+					t.Fatalf("evidence = %q, want the zoned phrase", ev)
+				}
+				for _, observation := range inst.AccountLimitObservations() {
+					if observation.ResetAt.After(reset) {
+						t.Fatalf("a limit past the real reset was recorded against the account: %+v", observation)
+					}
+				}
+			})
+		}
 	}
 }

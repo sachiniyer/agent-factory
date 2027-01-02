@@ -954,10 +954,11 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
   Ready and is no longer waiting on a reset.
 - **No parseable reset time** → the daemon retries on the fixed
   `limit_retry_interval` cadence. Set it to empty or `0` to leave such a session
-  surface-only. This holds for a session already switched to an account whose
+  surface-only, with the one exception below. The cadence also holds for a session already switched to an account whose
   limit has no reset time: the daemon starts it on that account once the limit
-  was last seen one interval ago, and a `retry-limit` you run yourself starts it
-  at once. If the account is still limited, the session parks again and waits
+  was last seen one interval ago (with the interval empty or `0`, a day after
+  the limit was recorded), and a `retry-limit` you run yourself starts it at
+  once. If the account is still limited, the session parks again and waits
   at least one more interval, and up to two. A recorded limit with no reset
   time never holds a handoff you ask for, and stops counting for automatic
   switching a day after the sighting that recorded it (re-reading the same

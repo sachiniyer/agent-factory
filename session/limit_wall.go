@@ -58,6 +58,10 @@ type limitWallClaim struct {
 	// serialized shadow on a non-parked row was a retired wall (#6972,
 	// Codex v1.0.347 upgrade path).
 	retiredKnown bool
+	// parkedAt is when the row parked on this wall: stamped when a park
+	// records a claim over a retired or empty shadow, carried while the row
+	// stays on the wall (#8880). Zero for a claim written before the field.
+	parkedAt time.Time
 }
 
 // limitWallClaimsLocked is the row's recorded wall knowledge: the live claim
@@ -306,6 +310,7 @@ func limitWallClaimToData(w limitWallClaim) LimitWallClaimData {
 		BannerPrefix: limitWallPrefixTail(w.banner.Prefix), BannerCount: w.banner.Count,
 		RuntimePID: w.runtimePID, RuntimeStartID: w.runtimeStartID,
 		RuntimeGen: w.runtimeGen, PromptSent: w.promptSent,
+		ParkedAt: w.parkedAt,
 	}
 	if w.retiredKnown {
 		retired := w.retired
@@ -325,6 +330,7 @@ func limitWallClaimFromData(d *LimitWallClaimData) limitWallClaim {
 		runtimePID: d.RuntimePID, runtimeStartID: d.RuntimeStartID,
 		runtimeGen: d.RuntimeGen, promptSent: d.PromptSent,
 		retired: d.Retired != nil && *d.Retired, retiredKnown: d.Retired != nil,
+		parkedAt: d.ParkedAt,
 	}
 }
 
@@ -425,6 +431,13 @@ func (i *Instance) noteLimitWallClaimLocked(agent string, resetAt time.Time, evi
 		runtimePID: i.limitWallRuntimePID, runtimeStartID: i.limitWallRuntimeStartID,
 		runtimeGen: i.limitWallRuntimeGen, promptSent: i.limitPromptSent,
 		retiredKnown: true,
+		parkedAt:     i.lastLimitWall.parkedAt,
+	}
+	if i.lastLimitWall.agent == "" || i.lastLimitWall.retired {
+		// A new park. Over a standing claim this is a re-read, which keeps the
+		// instant it carries — zero for a claim an older build wrote, so the
+		// reader falls back rather than taking the re-read's clock.
+		claim.parkedAt = instanceNow().UTC()
 	}
 	// A durable change only when the record actually differs — an unchanged
 	// re-sight rewrites the same claim and must flag nothing, or the poll
