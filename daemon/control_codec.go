@@ -51,6 +51,11 @@ type gobServerCodec struct {
 	// argv pointer (controlCallContext).
 	gone     context.Context
 	markGone context.CancelFunc
+	// held is every argv this codec stored in controlCallContexts and has not
+	// released, guarded by seqMu. Close releases what is left, so no entry
+	// outlives its connection — a client reusing a Seq would otherwise orphan
+	// one in the package-level map, where argvBySeq's overwrite cannot reach.
+	held map[any]struct{}
 }
 
 // controlCallContexts maps a control-socket call's argv pointer to its
@@ -79,6 +84,7 @@ func newGobServerCodec(conn net.Conn, pending *pendingUntracks, calls *inflightC
 		encBuf:    encBuf,
 		pending:   pending,
 		argvBySeq: make(map[uint64]any),
+		held:      make(map[any]struct{}),
 		calls:     calls,
 		doneBySeq: make(map[uint64][]func()),
 	}
@@ -96,14 +102,19 @@ func (c *gobServerCodec) ReadRequestHeader(r *rpc.Request) error {
 		}
 		return nil
 	}
+	// EVERY header error ends net/rpc's read loop (readRequestHeader returns
+	// keepReading=false for all of them; only errors after a good header —
+	// an unreadable body, an unknown method — get an in-band response and
+	// reading resumes). ServeCodec then waits for every handler before it
+	// calls Close, so the calls still running learn their client is gone here
+	// or not at all — on a reset or a corrupt header as much as on EOF (#8994).
+	c.markGone()
 	// A peer that can no longer be read can never receive a reply still owed —
 	// a parked unregister keyed to that reply would hold its requester exempt
-	// forever even though nothing is listening (Codex on #5186). io.EOF and
-	// io.ErrUnexpectedEOF are the failures that end net/rpc's read loop for
-	// good; a gob decode error gets an in-band error response and reading
-	// resumes, so only the terminal cases drain.
+	// forever even though nothing is listening (Codex on #5186). Only the
+	// end-of-stream cases drain: after a corrupt header the peer may still be
+	// reading the replies it is owed.
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
-		c.markGone()
 		if c.pending != nil {
 			c.pending.drain()
 		}
@@ -118,8 +129,13 @@ func (c *gobServerCodec) ReadRequestBody(body any) error {
 	if body != nil {
 		c.seqMu.Lock()
 		c.argvBySeq[c.curSeq] = body
+		// Close marks gone before it takes seqMu to release held, so a body
+		// read racing Close cannot store an entry nothing would release.
+		if c.gone.Err() == nil {
+			c.held[body] = struct{}{}
+			controlCallContexts.Store(body, c.gone)
+		}
 		c.seqMu.Unlock()
-		controlCallContexts.Store(body, c.gone)
 	}
 	return nil
 }
@@ -138,6 +154,7 @@ func (c *gobServerCodec) WriteResponse(r *rpc.Response, body any) error {
 	argv, registered := c.argvBySeq[r.Seq]
 	if registered {
 		delete(c.argvBySeq, r.Seq)
+		delete(c.held, argv)
 		controlCallContexts.Delete(argv)
 	}
 	var done func()
@@ -192,6 +209,12 @@ func (c *gobServerCodec) Close() error {
 	}
 	c.closed = true
 	c.markGone()
+	c.seqMu.Lock()
+	for argv := range c.held {
+		controlCallContexts.Delete(argv)
+	}
+	clear(c.held)
+	c.seqMu.Unlock()
 	// The connection is dead: anything still parked belongs to a reply the
 	// client will never read — release it rather than exempt the requester
 	// forever (#5182).
