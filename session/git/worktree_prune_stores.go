@@ -32,7 +32,11 @@ const (
 //
 // Anything unreadable, undecodable or unresolvable refuses (an error); a path that
 // simply does not exist is walked lexically (git ignores such an alternate).
-func objectStoresInsideDeletedRoots(worktreePath string) ([]string, error) {
+//
+// listings, when non-nil, supplies git's listing from a scan-wide memo keyed by
+// the object store (#8994) — see WorktreeListings. Pass nil wherever the answer
+// gates a deletion.
+func objectStoresInsideDeletedRoots(listings *WorktreeListings, worktreePath string) ([]string, error) {
 	leaf, err := registrationLeaf(worktreePath)
 	if err != nil {
 		return nil, err
@@ -72,7 +76,7 @@ func objectStoresInsideDeletedRoots(worktreePath string) ([]string, error) {
 
 	// Source 1: git's own listing.
 	stores := []string{objects}
-	listing, err := runBoundedWorktreeGit(worktreePath, true, "--no-optional-locks", "-c", "core.quotePath=false", "count-objects", "-v")
+	listing, err := listings.storeListing(objects, worktreePath)
 	if err != nil {
 		return nil, fmt.Errorf("could not list the object stores of %s: %w", worktreePath, err)
 	}

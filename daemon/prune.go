@@ -321,9 +321,10 @@ func (m *Manager) pruneCandidates(ctx context.Context, req PruneSessionsRequest,
 	// See PruneSessions: the slice must be non-nil so a zero-candidate run
 	// marshals [] rather than null.
 	candidates := []PruneCandidate{}
-	// One `git worktree list` per repository for the whole scan (#8988), not
-	// one per row: every row here is a preview, and apply re-judges each one
-	// under its own lock with a fresh listing before it deletes anything.
+	// One `git worktree list` per repository (#8988) and one `git count-objects
+	// -v` per object store (#8994) for the whole scan, not one per row: every
+	// row here is a preview, and apply re-judges each one under its own lock
+	// with fresh listings before it deletes anything.
 	var listings sessiongit.WorktreeListings
 	verdicts := make([]pruneRowVerdict, len(rows))
 	judge := func(i int) {
@@ -477,8 +478,9 @@ func (m *Manager) pruneGhostRows(req PruneSessionsRequest) ([]PruneSkippedEntry,
 // review). Restore the repository first, or remove the directory by hand
 // once its contents are preserved elsewhere.
 //
-// listings is the dry-run scan's worktree-listing memo (#8988); apply's
-// under-lock re-judgment passes nil so it lists afresh.
+// listings is the dry-run scan's memo of worktree listings (#8988) and object
+// store listings (#8994); apply's under-lock re-judgment passes nil so it
+// lists afresh.
 func pruneFilesystemRefusal(data session.InstanceData, listings *sessiongit.WorktreeListings) (head, reason string, identity bool) {
 	// The identity return answers "is this refusal the worktree-identity
 	// class" — the sentinel the verify probes carry BEFORE its flattening into
@@ -573,7 +575,7 @@ func pruneFilesystemRefusal(data session.InstanceData, listings *sessiongit.Work
 	// round 5). The branch survives reclaim, but it has no such content, so
 	// deleting here would silently destroy work the listing claims is
 	// recoverable. Restore it or clean it first.
-	reasons, err := sessiongit.WorktreeUnrecoverableContent(wtPath)
+	reasons, err := sessiongit.WorktreeUnrecoverableContent(listings, wtPath)
 	if err != nil {
 		return "", fmt.Sprintf("could not verify %s is clean before deletion: %v", wtPath, err), false
 	}
@@ -635,11 +637,12 @@ const pruneProbeDeadline = 10 * time.Second
 // PruneSessions is the control-socket/HTTP handler for the prune RPC. The
 // run is a pure read — no admission gate beyond manager readiness, matching
 // the other read-only RPCs.
-func (s *controlServer) PruneSessions(req PruneSessionsRequest, resp *PruneSessionsResponse) error {
-	// The control socket is net/rpc, whose handlers get no per-call context, so
-	// a socket client that goes away is not noticed; the HTTP route passes its
-	// request context through pruneSessions instead (#8988).
-	return s.pruneSessions(context.Background(), req, resp)
+func (s *controlServer) PruneSessions(req *PruneSessionsRequest, resp *PruneSessionsResponse) error {
+	// The control socket is net/rpc, whose handlers get no per-call context:
+	// req is the argv pointer the codec keyed its connection's gone context
+	// under, so a dry run stops when its socket client goes away (#8994). The
+	// HTTP route passes its request context through pruneSessions instead.
+	return s.pruneSessions(controlCallContext(req), *req, resp)
 }
 
 func (s *controlServer) pruneSessions(ctx context.Context, req PruneSessionsRequest, resp *PruneSessionsResponse) error {
@@ -673,7 +676,7 @@ func (s *controlServer) PruneSessionsForgetRecord(req PruneSessionsRequest, resp
 	if !req.ForgetRecord {
 		return fmt.Errorf("PruneSessionsForgetRecord serves only forget_record requests — use PruneSessions")
 	}
-	return s.PruneSessions(req, resp)
+	return s.pruneSessions(context.Background(), req, resp)
 }
 
 // boundedRead runs a persisted-row read on its own goroutine and returns its
