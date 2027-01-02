@@ -45,28 +45,71 @@ func (s LimitSighting) Standing() (LimitSighting, bool) {
 //
 //   - The newest submitted prompt is the latest column-0 `❯`/`>` row with one
 //     of claude's own turn cells below it: a `●`/`⏺` row at column 0.
+//
 //   - The bottom-most `❯`/`>` row (or the older boxed `│ >` row) is the
 //     composer or a menu, so nothing at or below it counts as a turn: a draft
 //     cannot make the composer a submitted prompt and hide the wall above it.
+//
 //   - A message above that prompt is history: the account served a turn
 //     after it. Everything below it stays, whatever it is: claude prints its
 //     own refusal indented under `⎿`, so no row rule can tell it from a quote,
 //     and a miss is the expensive error.
 //
-// With no such prompt on screen — no turn drawn yet, or a capture that does
-// not reach that far — the matches are returned unchanged.
+//   - Claude also continues by itself once the reset passes, with no new
+//     prompt row (#8880). A refused turn ends at its message, so a column-0
+//     `●`/`⏺` cell below a message is a turn served after it, and the message
+//     is history — unless the `⚠` footer Claude shows while it waits for the
+//     reset is still on screen: then the wall stands, whatever cell is drawn.
+//
+// With neither on screen — no turn drawn yet, or a capture that does not
+// reach that far — the matches are returned unchanged.
 func claudeCurrentMatches(content string, matches [][]int) [][]int {
-	prompt := claudeNewestSubmittedPrompt(content)
-	if prompt < 0 {
+	matches = matchesFrom(matches, claudeNewestSubmittedPrompt(content))
+	for _, m := range matches {
+		lineStart := strings.LastIndexByte(content[:m[0]], '\n') + 1
+		if strings.ContainsRune(xansi.Strip(content[lineStart:m[0]]), '⚠') {
+			return matches // Claude is still waiting on this wall
+		}
+	}
+	return matchesFrom(matches, claudeNewestTurnCell(content))
+}
+
+// matchesFrom keeps the matches at or below byte offset from; a negative
+// offset keeps them all.
+func matchesFrom(matches [][]int, from int) [][]int {
+	if from < 0 {
 		return matches
 	}
 	kept := matches[:0:0]
 	for _, m := range matches {
-		if m[0] >= prompt {
+		if m[0] >= from {
 			kept = append(kept, m)
 		}
 	}
 	return kept
+}
+
+// claudeNewestTurnCell returns the byte offset of the newest row above the
+// composer that opens with claude's turn cell (`●`/`⏺` at column 0), or -1
+// when there is none or no composer is captured. The composer is found as
+// claudeNewestSubmittedPrompt finds it, so a `●` typed into a draft is never
+// a turn.
+func claudeNewestTurnCell(content string) int {
+	end := len(content)
+	rows := strings.SplitAfter(content, "\n")
+	composerSeen := false
+	for i := len(rows) - 1; i >= 0; i-- {
+		start := end - len(rows[i])
+		row := xansi.Strip(rows[i])
+		first, _ := utf8.DecodeRuneInString(row)
+		if !composerSeen {
+			composerSeen = first == '❯' || first == '>' || strings.HasPrefix(row, "│ >") || strings.HasPrefix(row, "│ ❯")
+		} else if first == '●' || first == '⏺' {
+			return start
+		}
+		end = start
+	}
+	return -1
 }
 
 // claudeNewestSubmittedPrompt returns the byte offset of the newest submitted

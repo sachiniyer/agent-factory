@@ -175,3 +175,50 @@ func TestLimitResetNoBreakSpaceGutterIsABanner(t *testing.T) {
 		require.Equal(t, "You've hit your weekly limit", s.BannerText, name)
 	}
 }
+
+// zoneNBSPContinued is the #8880 screen after the reset passed: Claude went on
+// by itself — no new prompt row — served a turn, and sits idle at the composer
+// with the old message still on screen and the "⚠" footer gone.
+func zoneNBSPContinued() string {
+	rows := []string{zoneNBSPAgain, zoneNBSPBanner, "", "❯ X", "X", "", zoneNBSPAgain, zoneNBSPBanner, "",
+		"\x1b[38;5;231m●\x1b[39m Picking up where I left off.", "  ⎿  Read 3 files", "",
+		"\x1b[38;5;231m●\x1b[39m Done. X", ""}
+	return strings.Join(append(rows, zoneNBSPTail[:4]...), "\n") + "\n"
+}
+
+// A message Claude went on past by itself is history, local or off-box.
+func TestLimitContinuedByItselfIsHistory(t *testing.T) {
+	now := time.Date(2026, 12, 31, 15, 5, 0, 0, time.UTC)
+	d := NewLimitDetector(nil)
+	for name, s := range map[string]LimitSighting{
+		"local":   d.Sight(zoneNBSPContinued(), tmux.ProgramClaude, now),
+		"off-box": d.SightZoneUnknown(zoneNBSPContinued(), tmux.ProgramClaude, now),
+	} {
+		require.False(t, s.Hit, "%s: a served turn below the message and no wait footer: %+v", name, s)
+		require.True(t, s.Superseded, name)
+	}
+
+	// While the "⚠" footer is on screen Claude is still waiting: the wall
+	// stands, whatever turn cell is drawn above it.
+	waiting := strings.Replace(zoneNBSPContinued(), "\x1b[39m❯\n\x1b[38;5;244m"+strings.Repeat("─", 20)+"\n",
+		"\x1b[39m❯\n\x1b[38;5;244m"+strings.Repeat("─", 20)+"\n"+zoneNBSPTail[4]+"\n", 1)
+	require.Contains(t, waiting, "⚠")
+	s := d.SightZoneUnknown(waiting, tmux.ProgramClaude, time.Date(2026, 12, 31, 12, 14, 0, 0, time.UTC))
+	require.True(t, s.Hit)
+	require.Equal(t, time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC), s.ResetAt)
+}
+
+// A sub-agent's refusal inside a turn that goes on: if the main turn is served
+// afterwards the account is serving, and the message is history; if the main
+// turn is refused too, its own message is the wall.
+func TestLimitSubAgentRefusalInsideATurn(t *testing.T) {
+	head := "❯ fix it\n● Task(explore)\n  ⎿  You've hit your weekly limit · resets 3pm (UTC)\n"
+	composer := strings.Join(zoneNBSPTail[1:4], "\n") + "\n"
+	now := time.Date(2026, 12, 31, 12, 14, 0, 0, time.UTC)
+	d := NewLimitDetector(nil)
+	served := d.Sight(head+"● I'll do it myself. Done.\n"+composer, tmux.ProgramClaude, now)
+	require.False(t, served.Hit, "%+v", served)
+	refused := d.Sight(head+"● Continuing.\n  ⎿  You've hit your weekly limit · resets 3pm (UTC)\n"+composer, tmux.ProgramClaude, now)
+	require.True(t, refused.Hit)
+	require.Equal(t, 2, refused.BannerCount)
+}
