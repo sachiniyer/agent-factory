@@ -243,9 +243,9 @@ func DecodeQuestion(m Message) (QuestionPayload, error) {
 		return q, fmt.Errorf("%w: %s is a %s message", ErrNotQuestion, m.ID, m.Type)
 	}
 	if err := json.Unmarshal(m.Payload, &q); err != nil || q.Question == "" || len(q.Options) == 0 {
-		// A question sent through plain `af mail send --type question` before
-		// af ask existed carries no structured payload; it cannot be answered
-		// through the ask verbs.
+		// A mail of type `question` stored through SendMail with no payload
+		// carries no structured question; it cannot be answered through the
+		// ask verbs.
 		return q, fmt.Errorf("%w: %s has no structured question payload — reply to it with af mail send --reply-to", ErrNotQuestion, m.ID)
 	}
 	return q, nil
@@ -332,8 +332,8 @@ func (s *Store) firstAnswerLocked(id string) *Message {
 // countsAsAnswer reports whether a is a valid structured answer to q: q is a
 // structured question, a comes from one of q's recipients, and a's payload
 // decodes and fits q (ValidateAnswer). Only such a message settles the
-// question. A plain `af mail send --type answer --reply-to <id>` — mail the
-// mailbox accepts without question-specific validation — is ordinary mail
+// question. A plain mail of type `answer` with reply_to the question — which
+// SendMail accepts without question-specific validation — is ordinary mail
 // here: it neither answers the question nor blocks the validated answer
 // AppendAnswer stores, so it can never leave a question that reads as
 // answered yet cannot be shown (Codex on #8515).
@@ -470,9 +470,9 @@ func (s *Store) AppendAnswer(m Message) (Message, error) {
 //     question precedes its answers in creation order), so the pair is always
 //     kept together and the question never reads as open again.
 //
-// Everything else compacts on the ordinary rule: a plain `af mail send --type
-// question` (no structured payload, nothing can ever answer it), and a plain
-// `--type answer` reply that is not the question's settling answer.
+// Everything else compacts on the ordinary rule: a plain type-`question` mail
+// sent through SendMail (no structured payload, nothing can ever answer it),
+// and a plain type-`answer` reply that is not the question's settling answer.
 //
 // Kept pairs do not count against MaxUnhandledMessages: the cap counts only
 // messages a recipient has not handled, and keeping a handled message does not

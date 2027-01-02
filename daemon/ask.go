@@ -79,8 +79,8 @@ func askStoreError(err error) error {
 // --- views -------------------------------------------------------------------
 
 // questionView renders a stored question and its answer for the wire. A
-// question without a structured payload (one sent with plain `af mail send
-// --type question`) has no view: ok is false.
+// question without a structured payload (one stored as plain mail of type
+// `question` through SendMail) has no view: ok is false.
 func questionView(repoID string, st mail.QuestionState) (QuestionView, error) {
 	q, err := mail.DecodeQuestion(st.Question)
 	if err != nil {
@@ -414,8 +414,8 @@ func BoundQuestionList(resp *ListQuestionsResponse, limit int, order string) {
 }
 
 // appendQuestionViews renders sts onto out, skipping any question without a
-// structured payload — a plain `af mail send --type question` is mail, not
-// an ask, and has nothing for these verbs to show or answer.
+// structured payload — a plain mail of type `question` is mail, not an ask,
+// and has nothing for these verbs to show or answer.
 func appendQuestionViews(out []QuestionView, repoID string, sts []mail.QuestionState) []QuestionView {
 	for _, st := range sts {
 		if v, err := questionView(repoID, st); err == nil {
