@@ -43,7 +43,8 @@ func (a *Attention) QuestionID() string {
 
 // clearedByWork reports whether the agent's own evidence of work may clear a.
 func clearedByWork(a *Attention) bool {
-	return !strings.HasPrefix(a.Origin, AttentionOriginAskPrefix) && a.Origin != AttentionOriginTaskMail
+	return !strings.HasPrefix(a.Origin, AttentionOriginAskPrefix) && a.Origin != AttentionOriginTaskMail &&
+		a.Origin != AttentionOriginSwapUndelivered
 }
 
 // ErrAttentionNotLive rejects an attention request on a session whose agent is

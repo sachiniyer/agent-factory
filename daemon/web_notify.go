@@ -82,7 +82,8 @@ func newWebNotifier(store *webNotifyStore) *webNotifier {
 // agent or a question: a re-stamp of one of these, with no clear between, is
 // the same request and is not announced again.
 func automaticOrigin(origin string) bool {
-	return origin == session.AttentionOriginDialogHold || origin == session.AttentionOriginTaskMail
+	return origin == session.AttentionOriginDialogHold || origin == session.AttentionOriginTaskMail ||
+		origin == session.AttentionOriginSwapUndelivered
 }
 
 // observe is called for every published session row. It does no I/O, takes

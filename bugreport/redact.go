@@ -920,5 +920,6 @@ func redactedHostPlaceholder(name string) string {
 // knownAttentionOrigin reports whether origin is a value af itself writes: no
 // origin (the agent's own request), or one of the daemon's constants.
 func knownAttentionOrigin(origin string) bool {
-	return origin == "" || origin == session.AttentionOriginDialogHold
+	return origin == "" || origin == session.AttentionOriginDialogHold ||
+		origin == session.AttentionOriginSwapUndelivered
 }

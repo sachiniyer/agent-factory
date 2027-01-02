@@ -121,6 +121,16 @@ type AccountSwapData struct {
 	// so a daemon restart cannot grant a fresh budget: at the daemon's budget
 	// the swap fails terminally instead of sitting Lost with nothing retrying.
 	RecoveryFailures int `json:"recovery_failures,omitempty"`
+	// ReplacementStartedAt is when the replacement's panes first started
+	// (#8999): the clock the daemon's undelivered-handoff notice runs from.
+	// Zero on records written before the field existed; the daemon stamps
+	// the first time it looks at one.
+	ReplacementStartedAt time.Time `json:"replacement_started_at,omitzero"`
+	// UndeliveredNoticeRaised records that the daemon raised its one notice
+	// for this swap's undelivered message (#8999). It lives on the swap
+	// record, so it is durable across a restart and goes away with the swap:
+	// a dismissed notice is never raised again for the same swap.
+	UndeliveredNoticeRaised bool `json:"undelivered_notice_raised,omitempty"`
 	// OriginalStartupStateUnknown preserves the real lifecycle value while
 	// ForStorage projects a pending replacement through the startup-unknown
 	// fence understood by the immediately previous release. A current reader

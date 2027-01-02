@@ -1203,6 +1203,13 @@ stored prompt for the next limit resume, and the surfaces name it **Queue for
 limit resume** (TUI `c` picker and web pane header). The retry verdict is
 attached to that pending handoff mission; sending another prompt does not
 make the daemon resend it.
+If a committed account switch has still not delivered its message at least 90
+seconds after the new agent started, once af's own attempt to deliver it has
+ended, and the session is not waiting at a usage limit, the session raises one
+attention notice that names both accounts and says how to finish the switch.
+The agent working does not clear it. It clears by itself once the switch
+finishes or is retired, or when a usage limit arrives, and a dismissed notice is
+not raised again for the same switch.
 If that explicit retry delivers the mission but cannot persist its final
 settlement, every client reports the retry as completed with a warning. The TUI
 shows the warning as a completion message, the web keeps it in the confirmed

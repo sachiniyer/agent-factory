@@ -190,6 +190,10 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		m.finishUserKill(repoID, instance)
 		return
 	}
+	// A committed account swap that has not delivered its message says so
+	// (#8999). Ahead of the startup-unknown return on purpose: a readiness
+	// failure fences the row exactly when the user most needs to hear it.
+	m.noteSwapUndelivered(repoID, instance)
 	// A startup-unknown record is intentionally inert (#2207). The create may
 	// have launched a tmux session under a spelling this binding cannot address;
 	// probing that requested name cannot establish liveness, and automatically
