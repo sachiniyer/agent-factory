@@ -156,7 +156,9 @@ func (m *Manager) committedSwapAccountWall(swap *autoAccountSwap, loadEvidence a
 //     A sighting with no time recorded is treated as old: it cannot be dated,
 //     and dating it now would renew it on every check and block forever.
 //   - With the interval unset (empty or 0) the scheduler stays blocked, as
-//     documented for such a limit.
+//     documented for such a limit: by a stored wall until it is a day old
+//     (untimedAccountLimitTTL, #8880), by a sibling parked there now for as
+//     long as it stays parked.
 //
 // A launch that meets the limit again parks the row with a fresh sighting, so
 // the next scheduled attempt waits at least one interval and up to two: the

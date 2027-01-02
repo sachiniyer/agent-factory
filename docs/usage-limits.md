@@ -954,12 +954,16 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
   Ready and is no longer waiting on a reset.
 - **No parseable reset time** → the daemon retries on the fixed
   `limit_retry_interval` cadence. Set it to empty or `0` to leave such a session
-  surface-only. This holds for a session already switched to an account whose
+  surface-only, with the one exception below. The cadence also holds for a session already switched to an account whose
   limit has no reset time: the daemon starts it on that account once the limit
-  was last seen one interval ago, and a `retry-limit` you run yourself starts it
-  at once. If the account is still limited, the session parks again and waits
-  at least one more interval, and up to two. Choosing an account for a new switch still treats such a
-  limit as standing.
+  was last seen one interval ago (with the interval empty or `0`, a day after
+  the limit was recorded), and a `retry-limit` you run yourself starts it at
+  once. If the account is still limited, the session parks again and waits
+  at least one more interval, and up to two. A recorded limit with no reset
+  time never holds a handoff you ask for, and stops counting for automatic
+  switching a day after the sighting that recorded it (re-reading the same
+  message while parked does not renew it); a session parked at its limit on
+  that account right now still counts for both.
 - **Re-limit backoff** → if a resumed session immediately hits the wall again,
   the daemon backs off exponentially (settling at one attempt every 5 minutes)
   rather than hammering an exhausted plan. Killing the session is always the
@@ -981,8 +985,8 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
   scheduler uses the same honest evidence as `af quota`: a candidate is rejected
   when af currently observes one of its sessions at a limit; absence of that
   observation is not presented as a provider guarantee. A recorded wall ends
-  exactly two ways: when its claimed reset passes (plus the short rolling-window
-  grace), or when the account's own usage record — the `rate_limits` snapshot
+  three ways: when its claimed reset passes (plus the short rolling-window
+  grace), a day after the sighting that recorded it when it claimed no reset, or when the account's own usage record — the `rate_limits` snapshot
   codex writes into its rollout store — reports every window below the
   configured wall at a record time comfortably after the wall was last seen,
   which is positive proof it is serving again. That proof is kept as a
@@ -994,8 +998,8 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
   thirty-minute margin past the last sighting before it counts; the record
   format carries no request-start field to order more precisely. Only a
   verified usage reading counts: today that is codex alone, so a claude,
-  devin, or other agent's wall still ends at its claimed reset — or never,
-  when none was claimed. A reading that reports no windows — or omits any
+  devin, or other agent's wall still ends at its claimed reset — or, when none
+  was claimed, a day after the sighting that recorded it. A reading that reports no windows — or omits any
   window the account is subject to, like `"secondary": null` — is silent
   about that window's wall, not proof it is below; and the indexer only
   scans each account's newest few rollouts —

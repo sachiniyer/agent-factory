@@ -337,6 +337,11 @@ func TestReadAccountLimitLedgerDropsUntrustworthyRetractions(t *testing.T) {
 // file a forward-jumped clock or an older binary left behind — frees nothing
 // while the real wall still excludes.
 func TestLimitedAccountsForSwapIgnoresAStoredFutureRetraction(t *testing.T) {
+	// The wall below carries no reset and was seen at 2025-11-10T09:00Z: read
+	// it within a day of that, before it ages out (#8880).
+	prevNow := nowFunc
+	t.Cleanup(func() { nowFunc = prevNow })
+	nowFunc = func() time.Time { return time.Date(2025, 11, 10, 13, 0, 0, 0, time.UTC) }
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	resetAccountLimitRetractionQuarantine(t)
 	writeRawAccountLimitLedger(t,
@@ -426,6 +431,11 @@ func TestRetractAccountLimitObservationsRefusesAFutureProof(t *testing.T) {
 func TestAccountLimitLedgerEventTimeBeatsWriteOrder(t *testing.T) {
 	observed := time.Date(2025, 11, 10, 9, 0, 0, 0, time.UTC)
 	proven := observed.Add(30 * time.Minute)
+	// The walls carry no reset: read them within a day of their sighting,
+	// before they age out (#8880).
+	prevNow := nowFunc
+	t.Cleanup(func() { nowFunc = prevNow })
+	nowFunc = func() time.Time { return observed.Add(2 * time.Hour) }
 
 	t.Run("retraction written first, wall retained second, wall is newer", func(t *testing.T) {
 		t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
@@ -1278,6 +1288,11 @@ func TestReconcileAccountLimitProofsRequiresTheWriteMargin(t *testing.T) {
 // The cheap gate must let every real codex wall through while sparing users
 // without one the durable scan entirely.
 func TestAccountLimitProofWorthScanning(t *testing.T) {
+	// The walls below carry no reset and were seen at 2025-11-10T09:00Z: read
+	// them within a day of that, before they age out (#8880).
+	prevNow := nowFunc
+	t.Cleanup(func() { nowFunc = prevNow })
+	nowFunc = func() time.Time { return time.Date(2025, 11, 10, 13, 0, 0, 0, time.UTC) }
 	codexAccountDir := func(t *testing.T) {
 		t.Helper()
 		home, err := config.GetConfigDir()

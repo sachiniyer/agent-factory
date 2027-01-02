@@ -18,6 +18,11 @@ import (
 // listing, a table cell — and is not the provider speaking.
 const bannerLeadMarkers = "■⎿⚠✗✘✖×"
 
+// bannerLeadSpace is the blank a lead may hold around its marker. Claude Code
+// draws its result gutter as "⎿" and a NO-BREAK space (U+00A0) before the
+// text, so the plain-space set alone missed every such banner (#8880).
+const bannerLeadSpace = " \t\r\u00a0"
+
 // anchoredMatches keeps the matches that open their screen row, once ANSI styling
 // is stripped from what precedes them (#4721). The detectors used to search the
 // whole capture, so a healthy session that merely DISPLAYED the banner's words —
@@ -40,7 +45,7 @@ func anchoredMatches(content string, matches [][]int, lead *regexp.Regexp) [][]i
 			if lead.MatchString(prefix) {
 				kept = append(kept, m)
 			}
-		} else if strings.Trim(prefix, " \t\r"+bannerLeadMarkers) == "" {
+		} else if strings.Trim(prefix, bannerLeadSpace+bannerLeadMarkers) == "" {
 			kept = append(kept, m)
 		}
 	}

@@ -261,6 +261,10 @@ type LimitWallClaimData struct {
 	// the writer's own — retired — rather than the false a plain bool would
 	// mint (#6972, Codex upgrade path).
 	Retired *bool `json:"retired,omitempty"`
+	// ParkedAt is when the row parked on this wall (#8880): the reading clock
+	// a phrase first legible while parked resolves against. Absent on records
+	// written before it; readers then fall back to the account observation.
+	ParkedAt time.Time `json:"parked_at,omitzero"`
 }
 
 // IsZero reports whether the claim carries no recorded wall fact — the

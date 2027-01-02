@@ -511,7 +511,8 @@ func joinClaudeBannerRows(rowLead, content string) string {
 	for rest != "" {
 		var raw string
 		raw, rest = cutLine(rest)
-		stripped := strings.TrimRight(xansi.Strip(raw), " \t\r")
+		// The gutter's blank may be a no-break space on its rows too (#8880).
+		stripped := strings.TrimRight(strings.ReplaceAll(xansi.Strip(raw), "\u00a0", " "), " \t\r")
 		if !strings.HasPrefix(stripped, pad) ||
 			(len(stripped) > indent && stripped[indent] == ' ') {
 			break // not the continuation indent — a different row

@@ -198,7 +198,7 @@ func TestResumeFromLimit_CommittedSwapRetry_ProofBetweenParksFreesTheSession(t *
 // TestCommittedSwapAccountWall_UntimedWallHoldsForOneInterval pins #8878 at
 // the re-admission itself: for an identity a swap already committed to, a wall
 // without a reset time holds the scheduler's launch only until its sighting is
-// one limit_retry_interval old (always, when the interval is 0), and never
+// one limit_retry_interval old (for a day, when the interval is 0), and never
 // holds an operator's retry. A wall with a reset time still ahead holds both.
 func TestCommittedSwapAccountWall_UntimedWallHoldsForOneInterval(t *testing.T) {
 	now := time.Now().UTC()
@@ -216,7 +216,8 @@ func TestCommittedSwapAccountWall_UntimedWallHoldsForOneInterval(t *testing.T) {
 		{"young untimed wall holds the scheduler", untimed(now.Add(-5 * time.Minute)), 30 * time.Minute, false, true},
 		{"young untimed wall never holds the operator", untimed(now.Add(-5 * time.Minute)), 30 * time.Minute, true, false},
 		{"undated untimed wall counts as old", untimed(time.Time{}), 30 * time.Minute, false, false},
-		{"without an interval the scheduler stays held", untimed(now.Add(-48 * time.Hour)), 0, false, true},
+		{"without an interval the scheduler stays held", untimed(now.Add(-23 * time.Hour)), 0, false, true},
+		{"a stored untimed wall a day old no longer holds (#8880)", untimed(now.Add(-24 * time.Hour)), 0, false, false},
 		{"without an interval an undated wall still holds", untimed(time.Time{}), 0, false, true},
 		{"without an interval the operator is not held", untimed(now.Add(-48 * time.Hour)), 0, true, false},
 		{"future reset holds the scheduler", session.AccountLimitObservationData{
