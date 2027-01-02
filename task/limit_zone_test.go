@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,4 +128,50 @@ func TestLimitParkErrorZoneUnknown(t *testing.T) {
 
 	require.ErrorAs(t, limitParkError(d, zoneScreen, tmux.ProgramClaude, zoneTarget{known: false}), &park)
 	require.Contains(t, park.Evidence, "(UTC)", "the zoned banner is read even off-box")
+}
+
+// The screens 14 sandbox sessions parked on in #8880, as captured (session
+// text replaced by X). Claude Code draws its result gutter as "⎿" and a
+// NO-BREAK space before the banner; the row anchor took that for text, so the
+// zoned banners were never matched and only the zoneless "⚠" footer counted.
+var (
+	zoneNBSPAgain  = "\x1b[38;5;248m\x1b[49m∷ \x1b[3mUsage limit reached again · set to continue automatically at 3pm\x1b[0m"
+	zoneNBSPBanner = "  \x1b[38;5;248m⎿  \x1b[38;5;211mYou've hit your weekly limit · resets 3pm (UTC)"
+	zoneNBSPTail   = []string{
+		" \x1b[39m      \x1b[38;5;114m✔ Update installed · Restart to update\x1b[39m",
+		"\x1b[38;5;244m" + strings.Repeat("─", 20),
+		"\x1b[39m❯",
+		"\x1b[38;5;244m" + strings.Repeat("─", 20),
+		"\x1b[39m  \x1b[38;5;231m⚠ Usage limit reached · limit resets 3pm",
+	}
+)
+
+func zoneNBSPScreen(middle ...string) string {
+	rows := append([]string{zoneNBSPAgain, zoneNBSPBanner, "", "❯ X", "X", "", zoneNBSPAgain, zoneNBSPBanner}, middle...)
+	return strings.Join(append(rows, zoneNBSPTail...), "\n") + "\n"
+}
+
+func TestLimitResetNoBreakSpaceGutterIsABanner(t *testing.T) {
+	narrow := strings.Join([]string{
+		"\x1b[38;5;248m\x1b[49m∷ \x1b[3mUsage limit reached again · set to continue automatically\x1b[0m",
+		"\x1b[38;5;248m\x1b[3mat 3pm\x1b[0m",
+		zoneNBSPBanner,
+	}, "\n")
+	screens := map[string]string{
+		"most rows":               zoneNBSPScreen(),
+		"a turn cell in between":  zoneNBSPScreen("", "● X", ""),
+		"the footer wraps at 3pm": narrow + "\n" + strings.Join(zoneNBSPTail, "\n") + "\n",
+	}
+	now := time.Date(2026, 12, 31, 12, 14, 0, 0, time.UTC).In(zoneAt(t, "America/Los_Angeles"))
+	want := time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC)
+	d := NewLimitDetector(nil)
+	for name, screen := range screens {
+		s := d.SightZoneUnknown(screen, tmux.ProgramClaude, now)
+		require.True(t, s.Hit, name)
+		require.Greater(t, s.BannerCount, 1, "%s: the ⎿  banners count", name)
+		require.True(t, s.HasResetTime, "%s: the zone was on screen", name)
+		require.Equal(t, want, s.ResetAt, name)
+		require.Equal(t, "resets 3pm (UTC)", s.Evidence, name)
+		require.Equal(t, "You've hit your weekly limit", s.BannerText, name)
+	}
 }
