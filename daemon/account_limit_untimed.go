@@ -13,13 +13,16 @@ import (
 // evidence under both and still counts.
 
 // untimedAccountLimitTTL is how long a stored limit with no reset time keeps
-// its account out of automatic choice after it was last seen. If the account
+// its account out of automatic choice after the sighting that recorded it
+// (ObservedAt). A parked session re-reading the same message does not renew
+// it; that session holds the account through the live wall instead, and once
+// it leaves, the record may already be a day old. If the account
 // is in fact still limited, the moved session meets the limit again and
 // records it afresh, so a wrong guess costs one move a day.
 const untimedAccountLimitTTL = 24 * time.Hour
 
 // untimedAccountLimitAged reports whether observation is a stored limit with
-// no reset time last seen at least untimedAccountLimitTTL ago. A row with no
+// no reset time recorded at least untimedAccountLimitTTL ago. A row with no
 // sighting time cannot be dated and keeps its old behavior.
 func untimedAccountLimitAged(observation session.AccountLimitObservationData, now time.Time) bool {
 	return observation.ResetAt.IsZero() && !observation.ObservedAt.IsZero() &&

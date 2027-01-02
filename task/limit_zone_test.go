@@ -222,3 +222,54 @@ func TestLimitSubAgentRefusalInsideATurn(t *testing.T) {
 	require.True(t, refused.Hit)
 	require.Equal(t, 2, refused.BannerCount)
 }
+
+// Review of #8998: the shapes the wider anchor admits, decided.
+func TestLimitNoBreakSpaceGutterReviewShapes(t *testing.T) {
+	notice := func(name string) string {
+		return "  \x1b[38;5;248m⎿  \x1b[38;5;211mYou've hit your " + name + " limit · resets 3pm (UTC)\x1b[39m\n"
+	}
+	composer := strings.Join(zoneNBSPTail[1:4], "\n") + "\n"
+	after := time.Date(2026, 12, 31, 15, 5, 0, 0, time.UTC)
+	d := NewLimitDetector(nil)
+	sights := func(screen string, now time.Time) map[string]LimitSighting {
+		return map[string]LimitSighting{
+			"local":   d.Sight(screen, tmux.ProgramClaude, now),
+			"off-box": d.SightZoneUnknown(screen, tmux.ProgramClaude, now),
+		}
+	}
+
+	// History: a turn cell follows the message, and no "⚠" footer is shown.
+	for name, screen := range map[string]string{
+		"auto-continue after the reset (the reviewer's screen)": "❯ do the thing\n● Working on it.\n" + notice("weekly") +
+			"● Continuing where I left off.\n● Done: all tests pass.\n" + composer,
+		"a tool result whose first line is the phrase": "❯ show me the fixture\n● Bash(cat testdata/limit.txt)\n" + notice("weekly") +
+			"● That file holds the banner.\n" + composer,
+		"a sub-agent refused on one model while the turn goes on": "❯ review it\n● Task(review)\n" + notice("Opus") +
+			"● I reviewed it myself instead.\n" + composer,
+	} {
+		for where, s := range sights(screen, after) {
+			require.False(t, s.Hit, "%s, %s: %+v", name, where, s)
+			require.True(t, s.Superseded, "%s, %s", name, where)
+		}
+	}
+
+	// Known residual, decided: a tool result printing the phrase as its first
+	// line, with the turn ending right there, is indistinguishable from the
+	// provider's own refusal by position — and a missed wall is the costlier
+	// error. It reads as a limit.
+	for where, s := range sights("❯ show me the fixture\n● Bash(cat testdata/limit.txt)\n"+notice("weekly")+composer, after) {
+		require.True(t, s.Hit, "known residual, %s", where)
+	}
+
+	// A wrapped notice rejoins whether the continuation indent is plain spaces
+	// or carries the gutter's no-break space.
+	before := time.Date(2026, 12, 31, 12, 14, 0, 0, time.UTC)
+	for name, indent := range map[string]string{"plain spaces": "     ", "a no-break space": "     "} {
+		screen := "❯ do the thing\n  \x1b[38;5;248m⎿  \x1b[38;5;211mYou've hit your weekly limit · resets\n" +
+			indent + "3pm (UTC)\x1b[39m\n" + composer
+		for where, s := range sights(screen, before) {
+			require.True(t, s.Hit, "%s, %s", name, where)
+			require.Equal(t, time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC), s.ResetAt, "%s, %s: %+v", name, where, s)
+		}
+	}
+}

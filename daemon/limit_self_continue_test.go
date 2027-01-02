@@ -153,3 +153,53 @@ func TestSelfContinueRowParkedBeforeUpgrade(t *testing.T) {
 		})
 	}
 }
+
+// Review of #8998 (the upgrade P2): a row parked before the upgrade re-reads
+// its screen after the reset passed, with Claude's "⚠" footer still shown. The
+// phrase changes ("" or "resets 3pm" → "resets 3pm (UTC)"), so
+// setLimitReachedAtEpoch's parked dedupe falls through to a re-park. The new
+// phrase must resolve as of the sighting that parked the row — today's 3pm —
+// not roll forward to tomorrow and hold the account for a day.
+func TestParkedRowReReadAfterResetKeepsTodaysReset(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		offBox   bool
+		evidence func(reset time.Time) string
+		timed    bool
+	}{
+		{"off-box row parked untimed on the zoneless footer", true, func(time.Time) string { return "" }, false},
+		{"local row parked on the footer's own phrase", false, func(reset time.Time) string { return "resets " + clockPhrase(reset) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, inst := selfContinueSession(t, tc.offBox)
+			// Parked now (the session's own clock stamps the sighting), on a
+			// wall that resets at the next top of the hour.
+			reset := passedReset().Add(time.Hour)
+			parkedReset := time.Time{}
+			if tc.timed {
+				parkedReset = reset
+			}
+			inst.SetLimitReachedAtEvidence(parkedReset, tc.evidence(reset), session.LimitBanner{Count: 1}, false)
+
+			// The daemon reads the still-waiting screen five minutes after it.
+			prev := nowFunc
+			nowFunc = func() time.Time { return reset.Add(5 * time.Minute) }
+			t.Cleanup(func() { nowFunc = prev })
+			_, epoch := inst.InFlightOpAndEpoch()
+			m.resolveIdleLiveness(inst, selfContinueScreen(reset, false), epoch)
+
+			got, ok := inst.LimitResetAt()
+			if !inst.LimitReached() || !ok || !got.Equal(reset) {
+				t.Fatalf("want parked on today's %v, got parked=%v reset=%v (ok=%v)", reset, inst.LimitReached(), got, ok)
+			}
+			if ev := inst.LimitResetEvidence(); ev != "resets "+clockPhrase(reset)+" (UTC)" {
+				t.Fatalf("evidence = %q, want the zoned phrase", ev)
+			}
+			for _, observation := range inst.AccountLimitObservations() {
+				if observation.ResetAt.After(reset) {
+					t.Fatalf("a limit past the real reset was recorded against the account: %+v", observation)
+				}
+			}
+		})
+	}
+}

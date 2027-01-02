@@ -232,3 +232,25 @@ func (i *Instance) MarkAccountLimitObservationsPersisted(written []AccountLimitO
 		i.accountLimitObsUnpersisted = false
 	}
 }
+
+// LimitWallSightedAt returns when the row's standing wall was recorded: the
+// sighting instant of the durable observation its live claim filed (same
+// identity, same reset kind). ok is false off the wall or without one. A
+// parked re-read never moves that instant, so it is the first sighting of the
+// wall — the reading clock a phrase first seen while parked must resolve
+// against, or a clock-only "resets 3pm" read after 3pm rolls forward a day
+// (#8880).
+func (i *Instance) LimitWallSightedAt() (time.Time, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if i.liveness != LiveLimitReached {
+		return time.Time{}, false
+	}
+	for _, observation := range i.accountLimitObservations {
+		if observation.Agent == i.limitAgent && observation.Account == i.limitAccount &&
+			observation.ResetAt.IsZero() == i.limitResetAt.IsZero() && !observation.ObservedAt.IsZero() {
+			return observation.ObservedAt, true
+		}
+	}
+	return time.Time{}, false
+}

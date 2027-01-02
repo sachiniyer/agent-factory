@@ -76,6 +76,19 @@ func (m *Manager) resolveIdleLiveness(instance *session.Instance, content string
 				s.ResetAt, authoritative = resetAt, true
 			}
 		}
+		// A parked row reading a new phrase for its wall reads it as of the
+		// sighting that parked it: a clock-only "resets 3pm" first read after
+		// 3pm would otherwise roll forward a day, park until tomorrow, and
+		// record that against the account (#8880 — rows parked on a zoneless
+		// footer re-read after an upgrade makes the zoned message legible).
+		if agent == tmux.ProgramClaude && !authoritative && s.HasResetTime &&
+			instance.LimitReached() && s.Evidence != instance.LimitResetEvidence() {
+			if at, ok := instance.LimitWallSightedAt(); ok {
+				if r := sight(content, agent, at); r.HasResetTime && r.Evidence == s.Evidence {
+					s.ResetAt = r.ResetAt
+				}
+			}
+		}
 		// The unchanged emission of a wall this row already recorded — reset
 		// spent, resume send landed — is residue, not a wall (#6959 review):
 		// a cleared row falls through to the ordinary liveness reads below
