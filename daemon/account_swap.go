@@ -917,7 +917,7 @@ func (m *Manager) stopVSCodeForAccountSwap(key string, instance *session.Instanc
 	return nil
 }
 
-func (m *Manager) limitedAccountsForSwap(agent string, loadEvidence accountLimitEvidenceLoader) ([]string, error) {
+func (m *Manager) limitedAccounts(agent string, loadEvidence accountLimitEvidenceLoader, userRequested bool) ([]string, error) {
 	instances := m.trackedInstances()
 	limitedSet := make(map[string]struct{})
 	now := nowFunc()
@@ -926,7 +926,7 @@ func (m *Manager) limitedAccountsForSwap(agent string, loadEvidence accountLimit
 		return nil, fmt.Errorf("load durable account-limit evidence: %w", err)
 	}
 	for _, observation := range evidence.Observations {
-		if accountLimitObservationExcludes(observation, agent, evidence.Retractions, now) {
+		if accountLimitObservationExcludes(observation, agent, evidence.Retractions, now) && storedLimitHolds(observation, userRequested) {
 			limitedSet[observation.Account] = struct{}{}
 		}
 	}
@@ -952,7 +952,7 @@ func (m *Manager) limitedAccountsForSwap(agent string, loadEvidence accountLimit
 			}
 		}
 		for _, observation := range other.AccountLimitObservations() {
-			if accountLimitObservationExcludes(observation, agent, evidence.Retractions, now) {
+			if accountLimitObservationExcludes(observation, agent, evidence.Retractions, now) && storedLimitHolds(observation, userRequested) {
 				limitedSet[observation.Account] = struct{}{}
 			}
 		}
@@ -976,6 +976,9 @@ func accountLimitObservationExcludes(observation session.AccountLimitObservation
 		return false
 	}
 	if !observation.ResetAt.IsZero() && !now.Before(observation.ResetAt.Add(limitResumeGrace)) {
+		return false
+	}
+	if untimedAccountLimitAged(observation, now) {
 		return false
 	}
 	for _, retraction := range retractions {

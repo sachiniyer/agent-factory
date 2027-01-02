@@ -270,7 +270,7 @@ func (m *Manager) evaluateManualAccountSwap(instance *session.Instance, swap *au
 	if _, err := agentaccount.Selected(home, swap.accountNamespace(), swap.to); err != nil {
 		return nil, err
 	}
-	limited, err := m.limitedAccountsForSwap(swap.accountNamespace(), loadAccountLimitEvidenceForSwap)
+	limited, err := m.limitedAccountsForUserHandoff(swap.accountNamespace(), loadAccountLimitEvidenceForSwap)
 	if err != nil {
 		return nil, err
 	}
