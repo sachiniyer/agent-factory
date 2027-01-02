@@ -1021,8 +1021,10 @@ It does clear when the user replies in the agent's pane or dismisses it; the
 question itself stays open until it is answered.
 
 Only a structured answer settles a question. A plain mail of type `answer`
-replying to it (`af mail send --type answer --reply-to <id>`) is ordinary mail:
-the question stays open and `AnswerQuestion` still accepts the real answer.
+replying to it (`POST /v1/SendMail` with `"type":"answer","reply_to":"<id>"`;
+the `af mail send --type` flag accepts only `message` and `status`) is ordinary
+mail: the question stays open and `AnswerQuestion` still accepts the real
+answer.
 
 Refusals are `mail_refusal` envelopes: `400` for a malformed question or an
 answer that does not fit, `403` for the asker answering its own question,
@@ -1033,8 +1035,9 @@ A structured question is never compacted out of the mailbox, whatever its
 age: open, its asker is still polling; answered, it is kept forever together
 with the answer that settled it, as the session's history of answered
 questions. Ordinary mail keeps the 30-day rule for handled messages. A plain
-mail of type `question` (sent with `af mail send`), and a plain `answer` reply
-that did not settle a question, compact like any other mail. Kept questions
+mail of type `question` (stored through `POST /v1/SendMail`, which accepts
+every `mail.Type` without question-specific validation), and a plain `answer`
+reply that did not settle a question, compact like any other mail. Kept questions
 and answers that every recipient has handled do not count against any
 mailbox's 10,000 unhandled-message cap.
 
