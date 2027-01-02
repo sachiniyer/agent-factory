@@ -637,11 +637,12 @@ const pruneProbeDeadline = 10 * time.Second
 // PruneSessions is the control-socket/HTTP handler for the prune RPC. The
 // run is a pure read — no admission gate beyond manager readiness, matching
 // the other read-only RPCs.
-func (s *controlServer) PruneSessions(req PruneSessionsRequest, resp *PruneSessionsResponse) error {
-	// The control socket is net/rpc, whose handlers get no per-call context, so
-	// a socket client that goes away is not noticed; the HTTP route passes its
-	// request context through pruneSessions instead (#8988).
-	return s.pruneSessions(context.Background(), req, resp)
+func (s *controlServer) PruneSessions(req *PruneSessionsRequest, resp *PruneSessionsResponse) error {
+	// The control socket is net/rpc, whose handlers get no per-call context:
+	// req is the argv pointer the codec keyed its connection's gone context
+	// under, so a dry run stops when its socket client goes away (#8994). The
+	// HTTP route passes its request context through pruneSessions instead.
+	return s.pruneSessions(controlCallContext(req), *req, resp)
 }
 
 func (s *controlServer) pruneSessions(ctx context.Context, req PruneSessionsRequest, resp *PruneSessionsResponse) error {
@@ -675,7 +676,7 @@ func (s *controlServer) PruneSessionsForgetRecord(req PruneSessionsRequest, resp
 	if !req.ForgetRecord {
 		return fmt.Errorf("PruneSessionsForgetRecord serves only forget_record requests — use PruneSessions")
 	}
-	return s.PruneSessions(req, resp)
+	return s.pruneSessions(context.Background(), req, resp)
 }
 
 // boundedRead runs a persisted-row read on its own goroutine and returns its

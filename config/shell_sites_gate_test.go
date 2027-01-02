@@ -315,10 +315,10 @@ var shellSiteRegistry = map[string][]classifiedSite{
 		note: "`git -c core.fsmonitor= …` — git's per-invocation config override with an af-FIXED value, which UNSETS the " +
 			"fsmonitor hook/daemon so a read-only probe cannot spawn it (#5136, #5189); no operator or repo value reaches it",
 	}},
-	"session/git/worktree_prune_stores.go:objectStoresInsideDeletedRoots": {{
+	"session/git/worktree_prune_guard.go:<file scope>": {{
 		class: notAShell,
 		note: "`git -c core.quotePath=false count-objects -v` — git's per-invocation config override with an af-FIXED value, " +
-			"so the alternate listing prints raw bytes instead of octal escapes; no operator or repo value reaches it (#5189)",
+			"so the alternate listing prints raw bytes instead of octal escapes; no operator or repo value reaches it (#5189). It is the readObjectStoreListing var, so a test can count the listings a scan reads (#8994)",
 	}},
 	"session/git/worktree_prune_apply.go:gitlinkPaths": {{
 		class: notAShell,

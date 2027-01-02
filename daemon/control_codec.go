@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bufio"
+	"context"
 	"encoding/gob"
 	"errors"
 	"io"
@@ -43,11 +44,35 @@ type gobServerCodec struct {
 	// each Seq; a slice, so a client that reuses a Seq cannot orphan an entry.
 	calls     *inflightCalls
 	doneBySeq map[uint64][]func()
+
+	// gone is done once the peer can no longer be read — it closed the
+	// connection or went away (#8994). net/rpc gives a handler no context, so
+	// a handler that wants to stop when its client leaves looks this up by its
+	// argv pointer (controlCallContext).
+	gone     context.Context
+	markGone context.CancelFunc
+}
+
+// controlCallContexts maps a control-socket call's argv pointer to its
+// connection's gone context, for as long as the call is in flight.
+var controlCallContexts sync.Map
+
+// controlCallContext is the context a control-socket handler taking a pointer
+// request runs under: done once the client that sent argv has gone away. Any
+// other argv — an HTTP request, a direct call — gets context.Background().
+func controlCallContext(argv any) context.Context {
+	if ctx, ok := controlCallContexts.Load(argv); ok {
+		return ctx.(context.Context)
+	}
+	return context.Background()
 }
 
 func newGobServerCodec(conn net.Conn, pending *pendingUntracks, calls *inflightCalls) *gobServerCodec {
 	encBuf := bufio.NewWriter(conn)
+	gone, markGone := context.WithCancel(context.Background())
 	return &gobServerCodec{
+		gone:      gone,
+		markGone:  markGone,
 		rwc:       conn,
 		dec:       gob.NewDecoder(conn),
 		enc:       gob.NewEncoder(encBuf),
@@ -78,6 +103,7 @@ func (c *gobServerCodec) ReadRequestHeader(r *rpc.Request) error {
 	// good; a gob decode error gets an in-band error response and reading
 	// resumes, so only the terminal cases drain.
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		c.markGone()
 		if c.pending != nil {
 			c.pending.drain()
 		}
@@ -93,6 +119,7 @@ func (c *gobServerCodec) ReadRequestBody(body any) error {
 		c.seqMu.Lock()
 		c.argvBySeq[c.curSeq] = body
 		c.seqMu.Unlock()
+		controlCallContexts.Store(body, c.gone)
 	}
 	return nil
 }
@@ -111,6 +138,7 @@ func (c *gobServerCodec) WriteResponse(r *rpc.Response, body any) error {
 	argv, registered := c.argvBySeq[r.Seq]
 	if registered {
 		delete(c.argvBySeq, r.Seq)
+		controlCallContexts.Delete(argv)
 	}
 	var done func()
 	if dones := c.doneBySeq[r.Seq]; len(dones) > 0 {
@@ -163,6 +191,7 @@ func (c *gobServerCodec) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.markGone()
 	// The connection is dead: anything still parked belongs to a reply the
 	// client will never read — release it rather than exempt the requester
 	// forever (#5182).
