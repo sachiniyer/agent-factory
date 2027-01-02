@@ -243,9 +243,9 @@ func DecodeQuestion(m Message) (QuestionPayload, error) {
 		return q, fmt.Errorf("%w: %s is a %s message", ErrNotQuestion, m.ID, m.Type)
 	}
 	if err := json.Unmarshal(m.Payload, &q); err != nil || q.Question == "" || len(q.Options) == 0 {
-		// A question stored as plain mail of type `question` (SendMail
-		// accepts the type without question-specific validation) carries no
-		// structured payload; it cannot be answered through the ask verbs.
+		// A mail of type `question` stored through SendMail with no payload
+		// carries no structured question; it cannot be answered through the
+		// ask verbs.
 		return q, fmt.Errorf("%w: %s has no structured question payload — reply to it with af mail send --reply-to", ErrNotQuestion, m.ID)
 	}
 	return q, nil
