@@ -337,7 +337,7 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	if count > 0 && len(current) == 0 {
 		s := LimitSighting{Superseded: true}
 		if agent == tmux.ProgramClaude { // the transcript may overrule the screen
-			standing := sightingOf(content, agent, matcher, matches, count, now, zoneKnown)
+			standing := sightingOf(content, agent, matcher, matches, matches, count, now, zoneKnown)
 			s.standing = &standing
 		}
 		return s
@@ -345,12 +345,13 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	if len(current) == 0 {
 		return LimitSighting{}
 	}
-	return sightingOf(content, agent, matcher, current, count, now, zoneKnown)
+	return sightingOf(content, agent, matcher, current, matches, count, now, zoneKnown)
 }
 
-// sightingOf fills the hit for the current matches; count is every anchored
-// banner on screen.
-func sightingOf(content, agent string, matcher agentLimitMatcher, matches [][]int, count int, now time.Time, zoneKnown bool) LimitSighting {
+// sightingOf fills the hit for the current matches; all is every anchored
+// banner on screen, history included, of which matches is the tail, and count
+// is len(all).
+func sightingOf(content, agent string, matcher agentLimitMatcher, matches, all [][]int, count int, now time.Time, zoneKnown bool) LimitSighting {
 	last := matches[len(matches)-1]
 	s := LimitSighting{
 		Hit:          true,
@@ -363,7 +364,7 @@ func sightingOf(content, agent string, matcher agentLimitMatcher, matches [][]in
 	if matcher.parseReset == nil {
 		return s
 	}
-	sightingReset(&s, matcher, agent, content, matches, now, zoneKnown) // the zone rules: limit_zone.go
+	sightingReset(&s, matcher, agent, content, matches, all, now, zoneKnown) // the zone rules: limit_zone.go
 	return s
 }
 

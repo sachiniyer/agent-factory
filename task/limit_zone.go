@@ -26,6 +26,13 @@ import (
 //     on. For an off-box agent af does not know that zone, so such a reset is
 //     dropped: a row already parked on the wall keeps the reset it recorded (a
 //     degraded re-sight), and a new one records none — never a guess.
+//
+// Rule 1 looks at history too (#8880). A zoned clause above the newest
+// submitted prompt is history as a wall, but the zone it names is the agent
+// machine's, and that does not change between turns. So a zoneless footer
+// below a prompt reads its clock in the zone of the nearest zoned clause with
+// the same clock, even one above that prompt. The anchor, banner text and
+// evidence stay the footer's: only the current match may identify the wall.
 
 // SightZoneUnknown is Sight for an agent on another machine whose time zone af
 // does not know (a docker, ssh, sandbox or hook session): a reset that depends
@@ -38,8 +45,9 @@ func (d LimitDetector) SightZoneUnknown(content, agent string, now time.Time) Li
 // instant changes between them depends on the reader's zone.
 var zoneProbes = [2]*time.Location{time.FixedZone("probe-a", 0), time.FixedZone("probe-b", 5*3600+1800)}
 
-// sightingReset fills s's reset from the matches, by the two rules above.
-func sightingReset(s *LimitSighting, m agentLimitMatcher, agent, content string, matches [][]int, now time.Time, zoneKnown bool) {
+// sightingReset fills s's reset from the matches, by the two rules above. all
+// is every anchored match on screen, of which matches is the tail.
+func sightingReset(s *LimitSighting, m agentLimitMatcher, agent, content string, matches, all [][]int, now time.Time, zoneKnown bool) {
 	parse := func(match []int, at time.Time) (time.Time, string, bool, bool) {
 		lineStart := strings.LastIndexByte(content[:match[0]], '\n') + 1
 		return m.parseReset(content[lineStart:match[0]], content[match[0]:], at)
@@ -56,10 +64,15 @@ func sightingReset(s *LimitSighting, m agentLimitMatcher, agent, content string,
 	}
 	if dependent(last) {
 		if agent == tmux.ProgramClaude {
-			if j, ok := zonedTwin(content, matches); ok {
-				if r, p, d, ok := parse(matches[j], now); ok {
-					s.BannerPrefix = content[:matches[j][0]]
-					s.BannerText = strings.Join(strings.Fields(xansi.Strip(content[matches[j][0]:matches[j][1]])), " ")
+			if j, ok := zonedTwin(content, all); ok {
+				if r, p, d, ok := parse(all[j], now); ok {
+					if j < len(all)-len(matches) {
+						// History lends its zone, never its anchor or phrase.
+						p = phrase
+					} else {
+						s.BannerPrefix = content[:all[j][0]]
+						s.BannerText = strings.Join(strings.Fields(xansi.Strip(content[all[j][0]:all[j][1]])), " ")
+					}
 					s.ResetAt, s.HasResetTime, s.Evidence, s.ResetDated = r.UTC(), true, p, d
 					return
 				}

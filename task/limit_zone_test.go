@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,4 +128,30 @@ func TestLimitParkErrorZoneUnknown(t *testing.T) {
 
 	require.ErrorAs(t, limitParkError(d, zoneScreen, tmux.ProgramClaude, zoneTarget{known: false}), &park)
 	require.Contains(t, park.Evidence, "(UTC)", "the zoned banner is read even off-box")
+}
+
+// #8880: the screen 14 sandbox sessions parked on. Claude retried after the
+// wall, so the zoned banner sits above the newest submitted prompt and only a
+// zoneless footer is current. The zone is still the sandbox's: the footer's
+// clock is read in it, while the anchor, text and evidence stay the footer's.
+func TestLimitResetZonedBannerAbovePromptLendsItsZone(t *testing.T) {
+	pair := "∷ Usage limit reached again · set to continue automatically at 3pm\n" +
+		"  ⎿  You've hit your weekly limit · resets 3pm (UTC)\n"
+	footer := "  ⚠ Usage limit reached · limit resets 3pm\n" +
+		"    Continuing automatically at 3pm · esc to cancel\n"
+	screen := pair + pair + "❯ continue\n⏺ Picking up where I left off.\n" + footer + "\n❯ \n"
+	now := time.Date(2026, 12, 31, 12, 14, 0, 0, time.UTC).In(zoneAt(t, "America/Los_Angeles"))
+	s := NewLimitDetector(nil).SightZoneUnknown(screen, tmux.ProgramClaude, now)
+	require.True(t, s.Hit)
+	require.True(t, s.HasResetTime, "the zone was on screen")
+	require.Equal(t, time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC), s.ResetAt)
+	require.Equal(t, "resets 3pm", s.Evidence, "the current banner's own phrase")
+	require.Equal(t, "Usage limit reached", s.BannerText, "history never anchors")
+	require.Contains(t, s.BannerPrefix, "❯ continue", "the anchor is the footer below the prompt")
+
+	// A zoned clause above the prompt with another clock is a different wall.
+	stale := strings.ReplaceAll(pair, "3pm", "9am")
+	s = NewLimitDetector(nil).SightZoneUnknown(stale+"❯ continue\n⏺ ok\n"+footer+"\n❯ \n", tmux.ProgramClaude, now)
+	require.True(t, s.Hit)
+	require.False(t, s.HasResetTime, "no zone for this clock, no guess")
 }
